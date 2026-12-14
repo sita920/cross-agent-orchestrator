@@ -34,7 +34,7 @@ const {
 } = await import('../core/discovery.mjs');
 const { getAdapter, listBuiltInAdapters } = await import('../core/adapters/index.mjs');
 const { resolveWindowsCmdShim } = await import('../core/adapters/cli-presets.mjs');
-const { extractDomainTokens, findReusableWorker, formatPoolMarkdown, getPoolPath, getPoolTelemetry, resolveScopeKey, upsertWorker } = await import('../core/pool.mjs');
+const { extractDomainTokens, findReusableWorker, formatPoolMarkdown, getPoolPath, getPoolTelemetry, isWorkerInFlight, resolveScopeKey, setWorkerInFlight, upsertWorker } = await import('../core/pool.mjs');
 const { dispatchExternalWorker } = await import('../core/runner.mjs');
 const { apply: applyDshPlugin } = await import('../hosts/dsh/index.mjs');
 
@@ -837,6 +837,72 @@ try {
     cmdGateFailed = true;
   }
   assert.equal(cmdGateFailed, true, 'L1: --adapter-cmd must fail without CROSS_ORCH_ALLOW_TEST_CMD=1');
+
+  // v1.1.2: inFlight skip/reclaim & explicit sessionId cwd auto-alignment
+  const inFlightPool = {
+    workers: [
+      {
+        id: 'w-live',
+        sessionId: 's-live',
+        role: 'DSH [inf]',
+        adapter: 'dsh',
+        cwd: cwdA,
+        contextWindow: 200000,
+        contextTokens: 1000,
+        inFlight: true,
+        inFlightPid: process.pid,
+        inFlightStartedAt: new Date().toISOString(),
+        lastActiveAt: new Date().toISOString(),
+      },
+    ],
+  };
+  assert.equal(isWorkerInFlight(inFlightPool.workers[0]), true);
+  assert.equal(findReusableWorker(inFlightPool, { role: 'DSH [inf]', adapter: 'dsh', cwd: cwdA }), null);
+
+  inFlightPool.workers[0].inFlightPid = 999999;
+  assert.equal(isWorkerInFlight(inFlightPool.workers[0]), false);
+  assert.equal(findReusableWorker(inFlightPool, { role: 'DSH [inf]', adapter: 'dsh', cwd: cwdA })?.worker.sessionId, 's-live');
+
+  // Explicit sessionId cwd auto-alignment
+  const alignScope = 'align-scope';
+  const alignSeed = await dispatchExternalWorker({
+    scopeKey: alignScope,
+    adapter: 'dsh',
+    role: 'DSH [align]',
+    cwd: cwdA,
+    prompt: 'seed',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  const alignRes = await dispatchExternalWorker({
+    scopeKey: alignScope,
+    adapter: 'dsh',
+    role: 'DSH [align]',
+    cwd: cwdB,
+    sessionId: alignSeed.sessionId,
+    prompt: 'check',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(alignRes.ok, true);
+  const alignPoolAfter = getPoolTelemetry(alignScope, loadConfig(alignScope), { cwd: cwdA });
+  const alignedWorker = alignPoolAfter.workers.find((w) => w.sessionId === alignSeed.sessionId);
+  assert.equal(alignedWorker.inFlight, false);
+  assert.ok(readFileSync(alignRes.logPath, 'utf8').includes(`cwd=${cwdA}`), 'explicit sessionId with mismatched cwd must align launchCwd');
+
+  // setWorkerInFlight blocks concurrent reuse while active
+  setWorkerInFlight(alignScope, { adapter: 'dsh', sessionId: alignSeed.sessionId, inFlight: true, pid: process.pid }, { cwd: cwdA });
+  const concRes = await dispatchExternalWorker({
+    scopeKey: alignScope,
+    adapter: 'dsh',
+    role: 'DSH [align]',
+    cwd: cwdA,
+    prompt: 'concurrent',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.notEqual(concRes.sessionId, alignSeed.sessionId, 'inFlight session must not be reused concurrently');
+  setWorkerInFlight(alignScope, { adapter: 'dsh', sessionId: alignSeed.sessionId, inFlight: false, pid: process.pid }, { cwd: cwdA });
 
   console.log('ALL_CROSS_ORCH_TESTS_PASSED');
 } finally {

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { resolveWindowsCmdShim } from './adapters/cli-presets.mjs';
@@ -12,7 +12,9 @@ import {
   extractScopeBasenames,
   findReusableWorker,
   loadPool,
+  normalizeScopePath,
   resolveScopeKey,
+  setWorkerInFlight,
   upsertWorker,
 } from './pool.mjs';
 
@@ -286,10 +288,42 @@ export async function dispatchExternalWorker(options = {}) {
   mkdirSync(logsDir, { recursive: true });
   cleanupStalePatchFiles(logsDir);
 
+  let launchCwd = cwd;
+  let effectivePrompt = String(options.prompt ?? '');
+  if (safeText(options.sessionId)) {
+    const matchedBySid = pool.workers.find(
+      (worker) => worker.adapter === adapterName && worker.sessionId === sessionId,
+    );
+    if (
+      matchedBySid?.cwd &&
+      existsSync(matchedBySid.cwd) &&
+      normalizeScopePath(matchedBySid.cwd) !== normalizeScopePath(cwd)
+    ) {
+      launchCwd = resolve(matchedBySid.cwd);
+      effectivePrompt = `[CWD NOTE: session runs in ${launchCwd}; target workspace is ${cwd}]\n${effectivePrompt}`;
+    }
+  }
+
+  let markedInFlight = false;
+  if (sessionId) {
+    try {
+      markedInFlight = setWorkerInFlight(scopeKey, { adapter: adapterName, sessionId, inFlight: true }, poolOptions);
+    } catch {
+      markedInFlight = false;
+    }
+  }
+  const clearInFlight = () => {
+    if (!markedInFlight || !sessionId) return;
+    markedInFlight = false;
+    try {
+      setWorkerInFlight(scopeKey, { adapter: adapterName, sessionId, inFlight: false }, poolOptions);
+    } catch {}
+  };
+
   const { command, baseArgs } = resolveCommand(adapter, options.adapterCmdOverride);
   const invocation = adapter.buildInvocation({
-    prompt: String(options.prompt ?? ''),
-    cwd,
+    prompt: effectivePrompt,
+    cwd: launchCwd,
     mode,
     model,
     permission,
@@ -305,39 +339,40 @@ export async function dispatchExternalWorker(options = {}) {
     }
   };
   const onSigInt = () => {
+    clearInFlight();
     cleanupTemp();
     process.removeListener('SIGTERM', onSigTerm);
     process.removeListener('exit', cleanupTemp);
     try { process.kill(process.pid, 'SIGINT'); } catch {}
   };
   const onSigTerm = () => {
+    clearInFlight();
     cleanupTemp();
     process.removeListener('SIGINT', onSigInt);
     process.removeListener('exit', cleanupTemp);
     try { process.kill(process.pid, 'SIGTERM'); } catch {}
   };
-  if (tempFiles.length > 0) {
-    process.once('SIGINT', onSigInt);
-    process.once('SIGTERM', onSigTerm);
-    process.once('exit', cleanupTemp);
-  }
+  process.once('SIGINT', onSigInt);
+  process.once('SIGTERM', onSigTerm);
+  process.once('exit', cleanupTemp);
 
   let runResult;
   try {
     runResult = await runProcess({
       command,
       args: finalArgs,
-      cwd,
+      cwd: launchCwd,
       env,
       stdinText: invocation.stdinText,
       timeoutSec,
     });
+  } catch (err) {
+    clearInFlight();
+    throw err;
   } finally {
-    if (tempFiles.length > 0) {
-      process.removeListener('SIGINT', onSigInt);
-      process.removeListener('SIGTERM', onSigTerm);
-      process.removeListener('exit', cleanupTemp);
-    }
+    process.removeListener('SIGINT', onSigInt);
+    process.removeListener('SIGTERM', onSigTerm);
+    process.removeListener('exit', cleanupTemp);
     cleanupTemp();
   }
 
@@ -348,7 +383,7 @@ export async function dispatchExternalWorker(options = {}) {
     `${stamp}-${adapterName}-${safeRoleFile}-${randomBytes(3).toString('hex')}.log`,
   );
   const logText = [
-    `# adapter=${adapterName} role=${role} mode=${mode} cwd=${cwd} exit=${runResult.exitCode} timedOut=${runResult.timedOut}`,
+    `# adapter=${adapterName} role=${role} mode=${mode} cwd=${launchCwd} exit=${runResult.exitCode} timedOut=${runResult.timedOut}`,
     `# command=${command} ${finalArgs.join(' ')}`,
     '=== STDOUT ===',
     runResult.stdout,
@@ -393,6 +428,7 @@ export async function dispatchExternalWorker(options = {}) {
   const shouldPersist = Boolean(effectiveSessionId) || runResult.exitCode === 0;
   let entry;
   if (shouldPersist) {
+    markedInFlight = false;
     try {
       entry = upsertWorker(scopeKey, {
         ...(previous || {}),
@@ -402,8 +438,11 @@ export async function dispatchExternalWorker(options = {}) {
         requestedModel: model,
         actualModel: parsed.actualModel || previous?.actualModel || '',
         mode,
-        cwd,
+        cwd: launchCwd,
         ownedScopes,
+        inFlight: false,
+        inFlightPid: 0,
+        inFlightStartedAt: '',
         contextWindow,
         contextTokens,
         turns,
@@ -415,6 +454,8 @@ export async function dispatchExternalWorker(options = {}) {
     } catch {
       entry = null;
     }
+  } else {
+    clearInFlight();
   }
   if (!entry) {
     entry = {

@@ -6,7 +6,28 @@ import { DEFAULT_CONFIG } from './config.mjs';
 
 const LOCK_STALE_MS = 15000;
 const LOCK_WAIT_MS = 2500;
+const INFLIGHT_STALE_MS = 10 * 60 * 1000;
 const SYNC_SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+export function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function isWorkerInFlight(worker) {
+  if (!worker || worker.inFlight !== true) return false;
+  const startedMs = worker.inFlightStartedAt ? Date.parse(worker.inFlightStartedAt) : 0;
+  if (!Number.isFinite(startedMs) || startedMs <= 0 || Date.now() - startedMs >= INFLIGHT_STALE_MS) {
+    return false;
+  }
+  return isPidAlive(worker.inFlightPid);
+}
 
 function sleepSync(ms) {
   Atomics.wait(SYNC_SLEEP_ARR, 0, 0, Math.max(1, ms));
@@ -171,6 +192,11 @@ function sanitizeWorker(worker) {
     contextHeavy: Boolean(worker.contextHeavy),
     lastExitCode: safeInt(worker.lastExitCode),
     lastLogPath: safeText(worker.lastLogPath),
+    inFlight: Boolean(worker.inFlight),
+    ...(Number.isInteger(Number(worker.inFlightPid)) && Number(worker.inFlightPid) > 0
+      ? { inFlightPid: Number(worker.inFlightPid) }
+      : {}),
+    ...(safeText(worker.inFlightStartedAt) ? { inFlightStartedAt: safeText(worker.inFlightStartedAt) } : {}),
     lastActiveAt: safeText(worker.lastActiveAt) || new Date(0).toISOString(),
     createdAt: safeText(worker.createdAt) || new Date().toISOString(),
   };
@@ -281,6 +307,7 @@ export function findReusableWorker(
     .map((worker) => ({ worker, status: computeWorkerStatus(worker, cfg) }))
     .filter(({ worker, status }) => {
       if (!worker?.sessionId) return false;
+      if (isWorkerInFlight(worker)) return false;
       if (safeText(worker.adapter).toLowerCase() !== wantedAdapter) return false;
       if (wantedCwd && worker.cwd && normalizeCwd(worker.cwd) !== wantedCwd) return false;
       return status.status === 'READY';
@@ -336,6 +363,35 @@ export function findReusableWorker(
 /**
  * Insert or update a session record, keyed by adapter + session id when known.
  */
+export function setWorkerInFlight(scopeKey, { adapter = '', sessionId = '', inFlight = false, pid = process.pid } = {}, options = {}) {
+  const sid = safeText(sessionId);
+  const ad = safeText(adapter, 'cli').toLowerCase();
+  if (!sid) return false;
+  const identity = poolIdentity(scopeKey, options);
+  return withPoolLock(identity.filePath, () => {
+    const pool = loadPool(scopeKey, options);
+    const idx = pool.workers.findIndex((w) => w.adapter.toLowerCase() === ad && w.sessionId === sid);
+    if (idx < 0) return false;
+    if (inFlight) {
+      pool.workers[idx] = {
+        ...pool.workers[idx],
+        inFlight: true,
+        inFlightPid: pid,
+        inFlightStartedAt: new Date().toISOString(),
+      };
+    } else {
+      if (pool.workers[idx].inFlightPid && pool.workers[idx].inFlightPid !== pid) return false;
+      const next = { ...pool.workers[idx], inFlight: false };
+      delete next.inFlightPid;
+      delete next.inFlightStartedAt;
+      pool.workers[idx] = next;
+    }
+    pool.updatedAt = new Date().toISOString();
+    savePool(scopeKey, pool, options);
+    return true;
+  });
+}
+
 export function upsertWorker(scopeKey, record = {}, options = {}) {
   const identity = poolIdentity(scopeKey, options);
   return withPoolLock(identity.filePath, () => {

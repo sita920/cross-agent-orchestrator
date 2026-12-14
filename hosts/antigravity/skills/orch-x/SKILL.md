@@ -20,6 +20,12 @@ You are acting as the **Brain** in **Antigravity**. Unlike single-window hooks t
 
 If your initial prompt contains `CROSS_ORCH_WORKER=1` or `[CROSS-ORCH-WORKER]`, you are an **Execution Worker (Hands)**. Execute directly and **never** call `orch_dispatch` or spawn subagents.
 
+## Strict External-Only Routing Rule (CRITICAL)
+
+- When `/orch-x` is active, **ALL** delegated work — including **read-only research, planning surveys, and audits (`mode: "research"`)** as well as coding/execution (`mode: "exec"`) — **MUST** go through `orch_dispatch`!
+- **NEVER** call Antigravity's built-in `invoke_subagent` (neither `TypeName="self"` nor `TypeName="research"`) or `swarm` when orchestrating via `/orch-x`, unless the user explicitly asks for native subagents or `orch_dispatch` fails.
+- Always pass the **specific project/repo subdirectory** as `cwd` (never a broad home directory), and keep `cwd` aligned when resuming a `sessionId`.
+
 ## Workflow
 
 1. **Discover External Agents & Models**: Call `orch_list_agents` or `orch_list_models` to inspect available CLIs and discovered models. Leave `model` empty (`""`) to follow the target agent's own default model.
@@ -28,6 +34,6 @@ If your initial prompt contains `CROSS_ORCH_WORKER=1` or `[CROSS-ORCH-WORKER]`, 
    - **Step 2 — Reuse Before Spawning**: Reuse a `READY` (`< 75%`) worker by matching `scope:` files -> coarse domain -> lowest-pct `READY` worker when `[POOL CAP]` is reached (pass its `sessionId`).
    - **Step 3 — Parallel / Rotation Flags**: Pass `forceNew: true` **only** for genuine parallel disjoint edits; pass `fresh: true` **only** when rotating a `PREPARE` (`>= 75%`) or `ROTATE` (`>= 85%`) worker.
 3. **Dispatch External Worker**:
-   - Provide a coarse subsystem `role`, optional `targetFiles` (`string[]`), self-contained `prompt`, and `cwd`.
+   - Provide a coarse subsystem `role`, optional `targetFiles` (`string[]`), self-contained `prompt`, and specific project `cwd`.
    - Use `mode: "research"` for read-only surveys (automatically enforces `read-only` permissions).
 4. **Audit & Rework**: Verify diffs and test results directly. Send localized rework back to the same `sessionId`, or take over in Brain if a worker stays blocked.

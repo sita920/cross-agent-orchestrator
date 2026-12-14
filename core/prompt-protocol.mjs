@@ -22,7 +22,8 @@ export function buildBrainProtocol({
     `Worker Selection Tree (cap=${maxActive} active READY workers):`,
     `1. Keep coarse subsystem roles (<= ${maxActive}); NEVER spawn disposable batch-*/hotfix-* or per-component workers.`,
     `2. Before spawning, check [ORCH POOL]: reuse READY (<${preparePct}%) worker matching scope: -> coarse domain -> lowest-pct under [POOL CAP].`,
-    `3. Use forceNew=true only for genuine parallel disjoint edits; use fresh=true only to rotate >=${preparePct}% PREPARE/ROTATE workers.`,
+    `3. Always pass the specific project/repo subdirectory as cwd (never a broad home directory), and keep cwd aligned when resuming sessionId.`,
+    `4. Use forceNew=true only for genuine parallel disjoint edits; use fresh=true only to rotate >=${preparePct}% PREPARE/ROTATE workers.`,
   ].join('\n');
 
   let protocol;
@@ -31,7 +32,8 @@ export function buildBrainProtocol({
       `[CROSS-AGENT ORCHESTRATOR | ${hostName} | Tool-Ready Mode]`,
       persistence,
       `Tools: ${tools}.`,
-      'Use orchestration on demand for heavy implementation, broad exploration, parallel independent work, multi-step testing, audit, or a useful cross-model check. Do not block casual chat or simple one-step answers.',
+      'Use orchestration on demand for heavy implementation, broad exploration (orch_dispatch with mode="research"), parallel independent work, multi-step testing, audit, or a useful cross-model check. Do not block casual chat or simple one-step answers.',
+      'Strict External Exclusivity: when orchestrating, route BOTH exec and read-only research through orch_dispatch; NEVER fall back to built-in subagents unless the user explicitly asks or orch_dispatch fails.',
       selectionTree,
       'Host keeps final direction, user communication, and acceptance. Switch to strict Brain-hands separation with orch_config({ strictBrain: true }).',
     ].join('\n');
@@ -41,7 +43,7 @@ export function buildBrainProtocol({
       persistence,
       `Tools: ${tools}.`,
       'Brain scope: plan, design, decompose, route, review, and communicate. Do not directly implement, run multi-step tests, or perform broad audits in the Brain window.',
-      'Delegate implementation, investigation, testing, and audit through orch_dispatch with clear role, scope, acceptance criteria, and expected evidence.',
+      'Delegate ALL implementation, investigation (mode="research"), testing, and audit through orch_dispatch with clear role, specific project cwd, acceptance criteria, and expected evidence. NEVER spawn built-in subagents instead.',
       selectionTree,
       `Parallelize only independent work. Allow at most ${Number(config.maxReworkRounds) || 0} focused rework round(s) before escalating. Review returned evidence before accepting.`,
     ].join('\n');
