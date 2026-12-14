@@ -1,7 +1,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { loadConfig } from '../../core/config.mjs';
-import { formatPoolMarkdown, loadPool } from '../../core/pool.mjs';
+import { computeWorkerStatus, formatPoolMarkdown, loadPool, resolveScopeKey } from '../../core/pool.mjs';
 import { buildBrainProtocol } from '../../core/prompt-protocol.mjs';
 
 function readStdin() {
@@ -94,7 +94,16 @@ async function main() {
     return;
   }
 
-  const scopeKey = conversationId || process.cwd();
+  const workspace =
+    (typeof input.workspacePath === 'string' && input.workspacePath.trim()) ||
+    (typeof input.workspaceRoot === 'string' && input.workspaceRoot.trim()) ||
+    (typeof input.cwd === 'string' && input.cwd.trim()) ||
+    process.cwd();
+  const scopeKey = resolveScopeKey({
+    scopeKey: typeof input.scopeKey === 'string' ? input.scopeKey : '',
+    cwd: workspace,
+    conversationId,
+  });
   const cfg = loadConfig(scopeKey);
   const stateFile = getStateFile(artifactDir);
   const prev = readHookState(stateFile);
@@ -120,15 +129,19 @@ async function main() {
     return;
   }
 
-  const pool = loadPool(scopeKey);
+  const pool = loadPool(scopeKey, { cwd: workspace, conversationId });
   const poolMarkdown = formatPoolMarkdown(pool, cfg);
+  const stablePoolSig = [...(pool.workers || [])]
+    .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+    .map((worker) => `${worker.id}:${worker.sessionId || ''}:${computeWorkerStatus(worker, cfg).status}`)
+    .join(';');
   const sig = [
     cfg.strictBrain,
     cfg.defaultAgent,
     cfg.defaultModel,
     cfg.defaultPermission,
     cfg.maxActiveWorkers,
-    poolMarkdown,
+    stablePoolSig,
   ].join('|');
 
   if (prev.enabled && prev.sig === sig) {

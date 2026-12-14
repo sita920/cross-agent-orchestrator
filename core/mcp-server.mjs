@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { createInterface } from 'node:readline';
 import { getConfigPath, loadConfig, saveConfig } from './config.mjs';
 import { getAgentCatalog } from './discovery.mjs';
-import { getPoolTelemetry } from './pool.mjs';
+import { getPoolTelemetry, resolveScopeKey } from './pool.mjs';
 import { dispatchExternalWorker } from './runner.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.1.0' };
+const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.1.1' };
+const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+const MAX_HEADER_BYTES = 16384;
 
 const TOOLS = [
   {
@@ -105,7 +106,9 @@ function textResult(text, structuredContent) {
 
 async function callTool(name, rawArgs) {
   const args = asObject(rawArgs);
-  const scopeKey = typeof args.scopeKey === 'string' ? args.scopeKey.trim() : '';
+  const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : process.cwd();
+  const explicitScope = typeof args.scopeKey === 'string' ? args.scopeKey.trim() : '';
+  const scopeKey = resolveScopeKey({ scopeKey: explicitScope, cwd });
 
   if (name === 'orch_list_agents') {
     const catalog = getAgentCatalog(Boolean(args.forceRefresh), scopeKey);
@@ -123,8 +126,7 @@ async function callTool(name, rawArgs) {
 
   if (name === 'orch_pool') {
     const cfg = loadConfig(scopeKey);
-    const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined;
-    const telemetry = getPoolTelemetry(scopeKey, cfg, cwd ? { cwd } : {});
+    const telemetry = getPoolTelemetry(scopeKey, cfg, { cwd });
     return textResult(telemetry.markdown, telemetry);
   }
 
@@ -142,6 +144,12 @@ async function callTool(name, rawArgs) {
   }
 
   if (name === 'orch_dispatch') {
+    if (process.env.CROSS_ORCH_WORKER === '1') {
+      return {
+        content: [{ type: 'text', text: 'Refused: orch_dispatch cannot run inside an external worker (CROSS_ORCH_WORKER=1).' }],
+        isError: true,
+      };
+    }
     const role = typeof args.role === 'string' ? args.role.trim() : '';
     const prompt = typeof args.prompt === 'string' ? args.prompt : '';
     if (!role) throw new Error('role is required');
@@ -150,7 +158,7 @@ async function callTool(name, rawArgs) {
       scopeKey,
       role,
       prompt,
-      cwd: args.cwd,
+      cwd,
       adapter: args.adapter,
       model: args.model,
       mode: args.mode,
@@ -203,7 +211,12 @@ export async function handleMessage(message) {
     });
   }
   if (method === 'ping') return success(id, {});
-  if (method === 'tools/list') return success(id, { tools: TOOLS });
+  if (method === 'tools/list') {
+    const tools = process.env.CROSS_ORCH_WORKER === '1'
+      ? TOOLS.filter((tool) => tool.name !== 'orch_dispatch')
+      : TOOLS;
+    return success(id, { tools });
+  }
   if (method === 'tools/call') {
     const params = asObject(message.params);
     const name = typeof params.name === 'string' ? params.name : '';
@@ -221,34 +234,126 @@ export async function handleMessage(message) {
   return failure(id, -32601, `Method not found: ${method}`);
 }
 
-function writeMessage(message, output) {
+function writeMessage(message, output, framing = 'ndjson') {
   if (!message) return;
-  output.write(`${JSON.stringify(message)}\n`);
+  const json = JSON.stringify(message);
+  if (framing === 'lsp') {
+    const byteLen = Buffer.byteLength(json, 'utf8');
+    output.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
+  } else {
+    output.write(`${json}\n`);
+  }
+}
+
+function findHeaderEnd(buf) {
+  const crlfIdx = buf.indexOf('\r\n\r\n');
+  const lfIdx = buf.indexOf('\n\n');
+  if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx < lfIdx)) {
+    return { headerEnd: crlfIdx, sepLen: 4 };
+  }
+  if (lfIdx !== -1) {
+    return { headerEnd: lfIdx, sepLen: 2 };
+  }
+  return null;
 }
 
 export function startMcpServer({ input = process.stdin, output = process.stdout } = {}) {
-  const rl = createInterface({ input, crlfDelay: Infinity });
   output.on?.('error', () => {});
   input.on?.('error', () => {});
-  const work = (async () => {
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
+
+  let buf = Buffer.alloc(0);
+  let lastFraming = 'ndjson';
+  let chain = Promise.resolve();
+
+  const enqueuePayload = (rawText, framing) => {
+    lastFraming = framing;
+    chain = chain.then(async () => {
       let message;
       try {
-        message = JSON.parse(trimmed);
+        message = JSON.parse(rawText);
       } catch {
-        writeMessage(failure(null, -32700, 'Parse error'), output);
-        continue;
+        writeMessage(failure(null, -32700, 'Parse error'), output, framing);
+        return;
       }
       try {
-        writeMessage(await handleMessage(message), output);
+        writeMessage(await handleMessage(message), output, framing);
       } catch (error) {
-        writeMessage(failure(message?.id ?? null, -32603, error?.message || 'Internal error'), output);
+        writeMessage(failure(message?.id ?? null, -32603, error?.message || 'Internal error'), output, framing);
       }
+    });
+  };
+
+  const drainBuffer = () => {
+    while (buf.length > 0) {
+      const headPreview = buf.toString('latin1', 0, Math.min(buf.length, 64));
+      if (/^\s*Content-Length\s*:/i.test(headPreview)) {
+        const hdr = findHeaderEnd(buf);
+        if (!hdr) {
+          if (buf.length > MAX_HEADER_BYTES) {
+            writeMessage(failure(null, -32600, 'Header exceeds maximum size'), output, 'lsp');
+            buf = Buffer.alloc(0);
+          }
+          return;
+        }
+        const headerText = buf.toString('latin1', 0, hdr.headerEnd);
+        const lenMatch = headerText.match(/Content-Length\s*:\s*(\d+)/i);
+        const contentLength = lenMatch ? Number.parseInt(lenMatch[1], 10) : -1;
+        if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > MAX_MESSAGE_BYTES) {
+          writeMessage(failure(null, -32600, 'Invalid or oversized Content-Length'), output, 'lsp');
+          buf = Buffer.alloc(0);
+          return;
+        }
+        const bodyStart = hdr.headerEnd + hdr.sepLen;
+        if (buf.length < bodyStart + contentLength) return;
+        const bodyText = buf.toString('utf8', bodyStart, bodyStart + contentLength);
+        buf = buf.subarray(bodyStart + contentLength);
+        enqueuePayload(bodyText, 'lsp');
+        continue;
+      }
+
+      const nlIdx = buf.indexOf(0x0a);
+      if (nlIdx === -1) {
+        if (buf.length > MAX_MESSAGE_BYTES) {
+          writeMessage(failure(null, -32600, 'Message exceeds 4MB limit'), output, lastFraming);
+          buf = Buffer.alloc(0);
+        }
+        return;
+      }
+      if (nlIdx > MAX_MESSAGE_BYTES) {
+        writeMessage(failure(null, -32600, 'Message exceeds 4MB limit'), output, 'ndjson');
+        buf = buf.subarray(nlIdx + 1);
+        continue;
+      }
+      const lineText = buf.toString('utf8', 0, nlIdx).trim();
+      buf = buf.subarray(nlIdx + 1);
+      if (!lineText) continue;
+      enqueuePayload(lineText, 'ndjson');
     }
-  })();
-  return { rl, work };
+  };
+
+  const work = new Promise((resolveWork) => {
+    input.on('data', (chunk) => {
+      const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      if (buf.length + chunkBuf.length > MAX_MESSAGE_BYTES + MAX_HEADER_BYTES) {
+        writeMessage(failure(null, -32600, 'Message buffer exceeds 4MB limit'), output, lastFraming);
+        buf = Buffer.alloc(0);
+        return;
+      }
+      buf = Buffer.concat([buf, chunkBuf]);
+      drainBuffer();
+    });
+    input.on('end', () => {
+      const rem = buf.toString('utf8').trim();
+      buf = Buffer.alloc(0);
+      if (rem) enqueuePayload(rem, 'ndjson');
+      chain.then(resolveWork, resolveWork);
+    });
+    input.on('error', () => {
+      chain.then(resolveWork, resolveWork);
+    });
+  });
+
+  return { work };
 }
 
 const entryPath = process.argv[1] ? resolve(process.argv[1]) : '';

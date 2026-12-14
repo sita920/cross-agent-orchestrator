@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -106,7 +107,7 @@ function readRawConfig(configPath) {
 
 function writeRawConfig(configPath, raw) {
   mkdirSync(dirname(configPath), { recursive: true });
-  const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}`;
+  const tmpPath = `${configPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(tmpPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
   renameSync(tmpPath, configPath);
 }

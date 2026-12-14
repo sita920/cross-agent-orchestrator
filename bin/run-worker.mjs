@@ -182,6 +182,10 @@ async function main() {
     return;
   }
 
+  if (opts.adapterCmd && process.env.CROSS_ORCH_ALLOW_TEST_CMD !== '1') {
+    throw new Error('--adapter-cmd requires CROSS_ORCH_ALLOW_TEST_CMD=1');
+  }
+
   const prompt = promptFrom(opts);
   if (!prompt.trim()) {
     throw new Error('prompt is required (--prompt, --prompt-file, or --prompt-stdin)');

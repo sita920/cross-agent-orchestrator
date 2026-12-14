@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +14,7 @@ const TARGETS = new Set(['dsh', 'claude', 'codex', 'gemini', 'antigravity', 'mcp
 const HELP = `cross-agent-orchestrator installer
 
 Usage:
-  install.mjs --target <dsh|claude|codex|gemini|antigravity|mcp> [options]
+  install.mjs [--target] <dsh|claude|codex|gemini|antigravity|mcp> [options]
 
 Options:
   --profile NAME   dsh profile (default: desktop)
@@ -42,6 +42,7 @@ function parseArgs(argv) {
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--uninstall') opts.uninstall = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (!arg.startsWith('-') && !opts.target) opts.target = arg;
   }
   return opts;
 }
@@ -82,10 +83,26 @@ function printMcpSetup(target) {
   ].join('\n'));
 }
 
+function validateProfileName(profile) {
+  const trimmed = String(profile || '').trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('-') ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('..') ||
+    !/^[a-zA-Z0-9._-]{1,64}$/.test(trimmed)
+  ) {
+    throw new Error(`Invalid --profile "${profile}": must match /^[a-zA-Z0-9._-]{1,64}$/ without leading "-" or ".."`);
+  }
+  return trimmed;
+}
+
 function installDsh(profile, dryRun, uninstall) {
+  const safeProfile = validateProfileName(profile);
   const args = uninstall
-    ? ['plugin', '--profile', profile, 'remove', PLUGIN_NAME]
-    : ['plugin', '--profile', profile, 'add', `link:${ROOT}`];
+    ? ['plugin', '--profile', safeProfile, 'remove', PLUGIN_NAME]
+    : ['plugin', '--profile', safeProfile, 'add', `link:${ROOT}`];
   if (dryRun) {
     process.stdout.write(`[dry-run] dsh ${args.map(quoteArg).join(' ')}\n`);
     return 0;
@@ -93,7 +110,7 @@ function installDsh(profile, dryRun, uninstall) {
   const { command, baseArgs } = resolveExecutable();
   const result = spawnSync(command, [...baseArgs, ...args], {
     stdio: 'inherit',
-    shell: /\.(cmd|ps1)$/i.test(command),
+    shell: false,
     windowsHide: true,
   });
   if (result.error) throw result.error;
@@ -135,6 +152,80 @@ function installAntigravity(dryRun, uninstall) {
   return 0;
 }
 
+function claudeDest() {
+  return resolve(join(homedir(), '.claude', 'plugins', PLUGIN_NAME));
+}
+
+function installClaude(dryRun, uninstall) {
+  const dest = claudeDest();
+  const expected = resolve(join(homedir(), '.claude', 'plugins', PLUGIN_NAME));
+  if (dest !== expected) throw new Error('Refusing to write outside the expected Claude plugin directory');
+
+  if (uninstall) {
+    if (dryRun) {
+      process.stdout.write(`[dry-run] remove ${dest}\n`);
+      return 0;
+    }
+    if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
+    process.stdout.write(`Removed ${dest}\n`);
+    return 0;
+  }
+
+  const sourceHost = join(ROOT, 'hosts', 'claude');
+  const sourceCore = join(ROOT, 'core');
+  if (dryRun) {
+    process.stdout.write([
+      `[dry-run] copy ${sourceHost} -> ${dest}`,
+      `[dry-run] copy ${sourceCore} -> ${join(dest, 'core')}`,
+      `[dry-run] update ${join(dest, '.mcp.json')} -> \${CLAUDE_PLUGIN_ROOT}/core/mcp-server.mjs`,
+      '',
+      'Claude .mcp.json',
+      mcpConfig(),
+      '',
+      'AGENTS.md snippet',
+      agentsSnippet(),
+      '',
+    ].join('\n'));
+    return 0;
+  }
+
+  if (!existsSync(sourceCore)) throw new Error(`Missing source directory: ${sourceCore}`);
+  if (!existsSync(sourceHost)) throw new Error(`Missing source directory: ${sourceHost}`);
+  mkdirSync(dest, { recursive: true });
+  cpSync(sourceHost, dest, { recursive: true, force: true });
+  cpSync(sourceCore, join(dest, 'core'), { recursive: true, force: true });
+
+  const mcpJsonPath = join(dest, '.mcp.json');
+  const bundledMcp = {
+    mcpServers: {
+      [PLUGIN_NAME]: {
+        command: 'node',
+        args: ['${CLAUDE_PLUGIN_ROOT}/core/mcp-server.mjs'],
+        env: { CROSS_ORCH_HOST: 'claude-code' },
+      },
+    },
+  };
+  if (existsSync(mcpJsonPath)) {
+    try {
+      const existing = JSON.parse(readFileSync(mcpJsonPath, 'utf8'));
+      if (existing?.mcpServers?.[PLUGIN_NAME]?.args) {
+        existing.mcpServers[PLUGIN_NAME].args = ['${CLAUDE_PLUGIN_ROOT}/core/mcp-server.mjs'];
+        delete existing._comment;
+        writeFileSync(mcpJsonPath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+      } else {
+        writeFileSync(mcpJsonPath, `${JSON.stringify(bundledMcp, null, 2)}\n`, 'utf8');
+      }
+    } catch {
+      writeFileSync(mcpJsonPath, `${JSON.stringify(bundledMcp, null, 2)}\n`, 'utf8');
+    }
+  } else {
+    writeFileSync(mcpJsonPath, `${JSON.stringify(bundledMcp, null, 2)}\n`, 'utf8');
+  }
+
+  process.stdout.write(`Installed ${PLUGIN_NAME} into ${dest} (bundled core/mcp-server.mjs)\n`);
+  return 0;
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help || !opts.target) {
@@ -147,25 +238,10 @@ function main() {
 
   if (target === 'dsh') return installDsh(opts.profile.trim(), opts.dryRun, opts.uninstall);
   if (target === 'antigravity') return installAntigravity(opts.dryRun, opts.uninstall);
+  if (target === 'claude') return installClaude(opts.dryRun, opts.uninstall);
 
   if (opts.uninstall) {
     process.stdout.write(`Remove the MCP server "${PLUGIN_NAME}" from the ${target} configuration.\n`);
-    return 0;
-  }
-  if (target === 'claude') {
-    process.stdout.write([
-      'Claude Code setup',
-      `Plugin source: ${join(ROOT, 'hosts', 'claude')}`,
-      `Plugin directory: ${join(homedir(), '.claude', 'plugins', PLUGIN_NAME)}`,
-      'Copy the plugin source there, or register the MCP server directly:',
-      '',
-      'Claude .mcp.json',
-      mcpConfig(),
-      '',
-      'AGENTS.md snippet',
-      agentsSnippet(),
-      '',
-    ].join('\n'));
     return 0;
   }
 

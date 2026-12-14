@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -31,7 +31,8 @@ const {
   getAgentCatalog,
 } = await import('../core/discovery.mjs');
 const { getAdapter, listBuiltInAdapters } = await import('../core/adapters/index.mjs');
-const { extractDomainTokens, findReusableWorker, formatPoolMarkdown, getPoolTelemetry, upsertWorker } = await import('../core/pool.mjs');
+const { resolveWindowsCmdShim } = await import('../core/adapters/cli-presets.mjs');
+const { extractDomainTokens, findReusableWorker, formatPoolMarkdown, getPoolPath, getPoolTelemetry, resolveScopeKey, upsertWorker } = await import('../core/pool.mjs');
 const { dispatchExternalWorker } = await import('../core/runner.mjs');
 const { apply: applyDshPlugin } = await import('../hosts/dsh/index.mjs');
 
@@ -90,6 +91,7 @@ async function runMcpRoundtrip() {
       clientInfo: { name: 'test-client', version: '1.0.0' },
     });
     assert.equal(initRes.result?.serverInfo?.name, 'cross-agent-orchestrator');
+    assert.equal(initRes.result?.serverInfo?.version, '1.1.1');
     notify('notifications/initialized');
 
     const listRes = await request(2, 'tools/list');
@@ -119,6 +121,60 @@ async function runMcpRoundtrip() {
       child.on('close', () => { clearTimeout(killTimer); resolveClose(); });
     });
   }
+}
+
+async function runMcpLspAndSecurityChecks() {
+  const serverPath = join(ROOT, 'core', 'mcp-server.mjs');
+
+  // 1. Content-Length framing + 4MB oversize rejection
+  const lspChild = spawn(process.execPath, [serverPath], {
+    cwd: TEST_ROOT,
+    env: testEnv(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let lspOut = Buffer.alloc(0);
+  lspChild.stdout.on('data', (chunk) => {
+    lspOut = Buffer.concat([lspOut, chunk]);
+  });
+  const sendLsp = (obj) => {
+    const body = JSON.stringify(obj);
+    lspChild.stdin.write(`Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`);
+  };
+  sendLsp({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} });
+  sendLsp({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} });
+  lspChild.stdin.write('Content-Length: 5000000\r\n\r\n{}');
+  await new Promise((r) => setTimeout(r, 350));
+  lspChild.stdin.end();
+  await new Promise((r) => lspChild.on('close', r));
+
+  const lspText = lspOut.toString('utf8');
+  assert.ok(lspText.includes('Content-Length: '), 'M4: MCP server must reply using Content-Length framing');
+  assert.ok(lspText.includes('"tools"'), 'M4: Content-Length tools/list must succeed');
+  assert.ok(lspText.includes('-32600') && lspText.includes('Content-Length'), 'M4: oversize Content-Length must return -32600 error');
+
+  // 2. CROSS_ORCH_WORKER=1 anti-recursion in MCP server (H2)
+  const workerChild = spawn(process.execPath, [serverPath], {
+    cwd: TEST_ROOT,
+    env: testEnv({ CROSS_ORCH_WORKER: '1' }),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let workerOut = '';
+  workerChild.stdout.on('data', (c) => { workerOut += c.toString('utf8'); });
+  workerChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n');
+  workerChild.stdin.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'orch_dispatch', arguments: { role: 'DSH [loop]', prompt: 'hi' } },
+  }) + '\n');
+  workerChild.stdin.end();
+  await new Promise((r) => workerChild.on('close', r));
+  const wLines = workerOut.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  const wTools = (wLines[0].result?.tools || []).map((t) => t.name);
+  assert.ok(!wTools.includes('orch_dispatch'), 'H2: tools/list must omit orch_dispatch when CROSS_ORCH_WORKER=1');
+  assert.equal(wLines[1].result?.isError, true, 'H2: orch_dispatch must return isError=true when CROSS_ORCH_WORKER=1');
 }
 
 try {
@@ -265,6 +321,23 @@ try {
   });
   assert.deepEqual(customAdapter.buildInvocation({ prompt: 'p', cwd: '/repo', sessionId: 'b1', model: 'm1' }).args, ['run', '--cwd', '/repo', '--resume', 'b1', '--model', 'm1']);
   assert.equal(customAdapter.parseOutput('plain\n', '', 0).text, 'plain');
+
+  // M3: reject leading "-" and control characters in model / sessionId
+  assert.throws(() => dshAdapter.buildInvocation({ prompt: 'p', model: '--evil', tempDir: patchDir }), /leading "-"/);
+  assert.throws(() => claudeAdapter.buildInvocation({ prompt: 'p', sessionId: '--dangerously-skip-permissions' }), /leading "-"/);
+  assert.throws(() => codexAdapter.buildInvocation({ prompt: 'p', model: 'm\n--flag' }), /control characters/);
+  assert.throws(() => geminiAdapter.buildInvocation({ prompt: 'p', sessionId: '-x' }), /leading "-"/);
+
+  if (process.platform === 'win32') {
+    const shimDir = join(TEST_ROOT, 'shim-test');
+    mkdirSync(join(shimDir, 'sub'), { recursive: true });
+    const shimJs = join(shimDir, 'sub', 'cli.js');
+    const shimCmd = join(shimDir, 'tool.cmd');
+    writeFileSync(shimJs, 'console.log("ok");\n', 'utf8');
+    writeFileSync(shimCmd, '@ECHO off\r\n"%dp0%\\sub\\cli.js" %*\r\n', 'utf8');
+    const resolvedShim = resolveWindowsCmdShim(shimCmd);
+    assert.equal(resolvedShim.baseArgs[0], shimJs, 'M3: .cmd shim must resolve to underlying .js');
+  }
 
   // (d) core/runner.mjs + core/pool.mjs (CROSS_ORCH_WORKER=1, <=15L/<=800c, cwd reuse, fresh)
   const mockWorkerPath = join(TEST_ROOT, 'mock-worker.mjs');
@@ -500,8 +573,91 @@ try {
   const authW = telAfter.workers.find((w) => w.sessionId === cRun1.sessionId);
   assert.ok(authW.ownedScopes.includes('jwt.mjs') && authW.ownedScopes.includes('authService.mjs'));
 
-  // (e) core/mcp-server.mjs stdio roundtrip
+  // (e) core/mcp-server.mjs stdio roundtrip + H2/M4 LSP framing
   await runMcpRoundtrip();
+  await runMcpLspAndSecurityChecks();
+
+  // M5 & L1: stale pool lock recovery + failed empty-session not persisted
+  const lockScope = 'lock-scope';
+  const lockPoolPath = getPoolPath(lockScope, { cwd: cwdA });
+  mkdirSync(join(TEST_STATE_DIR), { recursive: true });
+  writeFileSync(`${lockPoolPath}.lock`, '', 'utf8');
+  const staleTime = new Date(Date.now() - 25000);
+  utimesSync(`${lockPoolPath}.lock`, staleTime, staleTime);
+  upsertWorker(lockScope, { adapter: 'dsh', sessionId: 's-lock', role: 'DSH [lock]', cwd: cwdA }, { cwd: cwdA });
+  assert.equal(existsSync(`${lockPoolPath}.lock`), false, 'M5: stale lock must be recovered and cleaned up');
+
+  const failScript = join(TEST_ROOT, 'fail-empty.mjs');
+  writeFileSync(failScript, 'console.error("boom"); process.exit(4);\n', 'utf8');
+  const failRes = await dispatchExternalWorker({
+    scopeKey: lockScope,
+    adapter: 'dsh',
+    role: 'DSH [fail]',
+    cwd: cwdA,
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: failScript,
+  });
+  assert.equal(failRes.ok, false);
+  const poolAfterFail = getPoolTelemetry(lockScope, loadConfig(lockScope), { cwd: cwdA });
+  assert.ok(!poolAfterFail.workers.some((w) => w.role === 'DSH [fail]'), 'L1: failed empty-session run must not persist in pool');
+
+  // M2: temp patch files cleaned up after run
+  const logsBefore = readdirSync(TEST_LOG_DIR).filter((f) => f.endsWith('.yml'));
+  assert.equal(logsBefore.length, 0);
+  await dispatchExternalWorker({
+    scopeKey: lockScope,
+    adapter: 'dsh',
+    role: 'DSH [patch]',
+    cwd: cwdA,
+    model: 'secondary:m-deep',
+    prompt: 'check patch',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  const ymlsAfter = readdirSync(TEST_LOG_DIR).filter((f) => f.endsWith('.yml'));
+  assert.equal(ymlsAfter.length, 0, 'M2: temp patch YAML must be cleaned up after run');
+
+  // H3: unified scope between Antigravity hook & runner/MCP + stable poolSig
+  const wsH3 = join(TEST_ROOT, 'ws-h3');
+  const artH3 = join(TEST_ROOT, 'art-h3');
+  mkdirSync(wsH3, { recursive: true });
+  mkdirSync(artH3, { recursive: true });
+  const h3Scope = resolveScopeKey({ cwd: wsH3 });
+  saveConfig({ enabled: true, strictBrain: false }, h3Scope);
+  const h3Run = await dispatchExternalWorker({
+    adapter: 'dsh',
+    role: 'DSH [h3]',
+    cwd: wsH3,
+    prompt: 'h3 test',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  const hookPath = join(ROOT, 'hosts', 'antigravity', 'pre-invocation.mjs');
+  const hookOut1 = JSON.parse(execFileSync(process.execPath, [hookPath], {
+    cwd: TEST_ROOT,
+    env: testEnv(),
+    input: JSON.stringify({ conversationId: 'conv-h3-ignored-when-ws', workspacePath: wsH3, artifactDirectoryPath: artH3 }),
+    encoding: 'utf8',
+  }));
+  const hookMsg1 = hookOut1.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.ok(hookMsg1.includes(h3Run.sessionId), 'H3: hook must see worker written for same workspace cwd');
+
+  // Second READY turn on same worker -> turns increments, poolSig must stay stable (return {})
+  await dispatchExternalWorker({
+    adapter: 'dsh',
+    role: 'DSH [h3]',
+    cwd: wsH3,
+    prompt: 'h3 turn 2',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  const hookOut2 = JSON.parse(execFileSync(process.execPath, [hookPath], {
+    cwd: TEST_ROOT,
+    env: testEnv(),
+    input: JSON.stringify({ conversationId: 'conv-h3-ignored-when-ws', workspacePath: wsH3, artifactDirectoryPath: artH3 }),
+    encoding: 'utf8',
+  }));
+  assert.deepEqual(hookOut2, {}, 'H3: stable poolSig must not re-inject on routine READY turns');
 
   // (f) hosts/dsh/index.mjs mock Cordis ctx + anti-recursion
   const registeredTools = [];
@@ -546,6 +702,49 @@ try {
     });
     assert.ok(out.trim().length > 0, `install --dry-run --target ${target} must emit output`);
   }
+
+  // H1: positional target, --profile validation, and claude install bundling core/
+  const posOut = execFileSync(process.execPath, [join(ROOT, 'bin', 'install.mjs'), 'codex', '--dry-run'], {
+    env: testEnv(),
+    encoding: 'utf8',
+  });
+  assert.ok(posOut.includes('[codex] MCP configuration'), 'H1: positional target must work');
+
+  for (const badProf of ['bad;calc', '--evil', '../etc']) {
+    let failed = false;
+    try {
+      execFileSync(process.execPath, [join(ROOT, 'bin', 'install.mjs'), '--target', 'dsh', '--profile', badProf, '--dry-run'], {
+        env: testEnv(),
+        stdio: 'pipe',
+      });
+    } catch {
+      failed = true;
+    }
+    assert.equal(failed, true, `H1: --profile "${badProf}" must be rejected`);
+  }
+
+  const fakeHome = join(TEST_ROOT, 'fake-home');
+  mkdirSync(fakeHome, { recursive: true });
+  execFileSync(process.execPath, [join(ROOT, 'bin', 'install.mjs'), '--target', 'claude'], {
+    env: testEnv({ USERPROFILE: fakeHome, HOME: fakeHome }),
+    encoding: 'utf8',
+  });
+  const claudeDir = join(fakeHome, '.claude', 'plugins', 'cross-agent-orchestrator');
+  assert.ok(existsSync(join(claudeDir, 'core', 'mcp-server.mjs')), 'H1: claude install must bundle core/mcp-server.mjs');
+  const claudeMcp = JSON.parse(readFileSync(join(claudeDir, '.mcp.json'), 'utf8'));
+  assert.equal(claudeMcp.mcpServers['cross-agent-orchestrator'].args[0], '${CLAUDE_PLUGIN_ROOT}/core/mcp-server.mjs');
+
+  // L1: --adapter-cmd gated behind CROSS_ORCH_ALLOW_TEST_CMD=1
+  let cmdGateFailed = false;
+  try {
+    execFileSync(process.execPath, [join(ROOT, 'bin', 'run-worker.mjs'), '--adapter-cmd', mockWorkerPath, '--prompt', 'hi'], {
+      env: testEnv(),
+      stdio: 'pipe',
+    });
+  } catch {
+    cmdGateFailed = true;
+  }
+  assert.equal(cmdGateFailed, true, 'L1: --adapter-cmd must fail without CROSS_ORCH_ALLOW_TEST_CMD=1');
 
   console.log('ALL_CROSS_ORCH_TESTS_PASSED');
 } finally {

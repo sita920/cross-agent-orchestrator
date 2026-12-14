@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { resolveWindowsCmdShim } from './adapters/cli-presets.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { loadConfig } from './config.mjs';
 import { getAgentCatalog } from './discovery.mjs';
@@ -11,6 +12,7 @@ import {
   extractScopeBasenames,
   findReusableWorker,
   loadPool,
+  resolveScopeKey,
   upsertWorker,
 } from './pool.mjs';
 
@@ -55,7 +57,7 @@ function resolveCommand(adapter, override) {
   const raw = safeText(override);
   if (!raw) return adapter.resolveExecutable();
   if (/\.(m?js|cjs)$/i.test(raw)) return { command: process.execPath, baseArgs: [raw] };
-  return { command: raw, baseArgs: [] };
+  return resolveWindowsCmdShim(raw);
 }
 
 function runProcess({ command, args, cwd, env, stdinText, timeoutSec }) {
@@ -91,7 +93,21 @@ function runProcess({ command, args, cwd, env, stdinText, timeoutSec }) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill('SIGTERM'); } catch {}
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.on('error', () => {
+            try { child.kill('SIGKILL'); } catch {}
+          });
+        } catch {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      } else {
+        try { child.kill('SIGTERM'); } catch {}
+      }
       killTimer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch {}
       }, 3000);
@@ -163,9 +179,9 @@ function formatMicroReport({ adapter, role, sessionId, exitCode, model, status, 
  * appropriate. CROSS_ORCH_WORKER is always injected to prevent dsh recursion.
  */
 export async function dispatchExternalWorker(options = {}) {
-  const scopeKey = safeText(options.scopeKey);
-  const cfg = loadConfig(scopeKey);
   const cwd = resolve(safeText(options.cwd) || process.cwd());
+  const scopeKey = resolveScopeKey({ scopeKey: options.scopeKey, cwd });
+  const cfg = loadConfig(scopeKey);
   const adapterName = (safeText(options.adapter) || cfg.defaultAgent || 'dsh').toLowerCase();
   const role = safeText(options.role) || 'External Worker';
   const mode = options.mode === 'research' ? 'research' : 'exec';
@@ -215,6 +231,29 @@ export async function dispatchExternalWorker(options = {}) {
   });
   const finalArgs = [...baseArgs, ...invocation.args];
   const env = { ...invocation.env, CROSS_ORCH_WORKER: '1' };
+  const tempFiles = invocation.tempFiles || [];
+  const cleanupTemp = () => {
+    for (const tmp of tempFiles) {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+  };
+  const onSigInt = () => {
+    cleanupTemp();
+    process.removeListener('SIGTERM', onSigTerm);
+    process.removeListener('exit', cleanupTemp);
+    try { process.kill(process.pid, 'SIGINT'); } catch {}
+  };
+  const onSigTerm = () => {
+    cleanupTemp();
+    process.removeListener('SIGINT', onSigInt);
+    process.removeListener('exit', cleanupTemp);
+    try { process.kill(process.pid, 'SIGTERM'); } catch {}
+  };
+  if (tempFiles.length > 0) {
+    process.once('SIGINT', onSigInt);
+    process.once('SIGTERM', onSigTerm);
+    process.once('exit', cleanupTemp);
+  }
 
   let runResult;
   try {
@@ -227,9 +266,12 @@ export async function dispatchExternalWorker(options = {}) {
       timeoutSec,
     });
   } finally {
-    for (const tmp of invocation.tempFiles || []) {
-      try { rmSync(tmp, { force: true }); } catch {}
+    if (tempFiles.length > 0) {
+      process.removeListener('SIGINT', onSigInt);
+      process.removeListener('SIGTERM', onSigTerm);
+      process.removeListener('exit', cleanupTemp);
     }
+    cleanupTemp();
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -281,27 +323,33 @@ export async function dispatchExternalWorker(options = {}) {
   const now = new Date().toISOString();
 
   const ownedScopes = extractScopeBasenames(`${options.prompt ?? ''}\n${parsed.text || ''}`, promptScopes);
+  const shouldPersist = Boolean(effectiveSessionId) || runResult.exitCode === 0;
   let entry;
-  try {
-    entry = upsertWorker(scopeKey, {
-      ...(previous || {}),
-      sessionId: effectiveSessionId,
-      adapter: adapterName,
-      role,
-      requestedModel: model,
-      actualModel: parsed.actualModel || previous?.actualModel || '',
-      mode,
-      cwd,
-      ownedScopes,
-      contextWindow,
-      contextTokens,
-      turns,
-      contextHeavy: preliminaryStatus.status === 'ROTATE',
-      lastExitCode: runResult.exitCode,
-      lastLogPath: logPath,
-      lastActiveAt: now,
-    }, poolOptions);
-  } catch {
+  if (shouldPersist) {
+    try {
+      entry = upsertWorker(scopeKey, {
+        ...(previous || {}),
+        sessionId: effectiveSessionId,
+        adapter: adapterName,
+        role,
+        requestedModel: model,
+        actualModel: parsed.actualModel || previous?.actualModel || '',
+        mode,
+        cwd,
+        ownedScopes,
+        contextWindow,
+        contextTokens,
+        turns,
+        contextHeavy: preliminaryStatus.status === 'ROTATE',
+        lastExitCode: runResult.exitCode,
+        lastLogPath: logPath,
+        lastActiveAt: now,
+      }, poolOptions);
+    } catch {
+      entry = null;
+    }
+  }
+  if (!entry) {
     entry = {
       ...(previous || {}),
       sessionId: effectiveSessionId,

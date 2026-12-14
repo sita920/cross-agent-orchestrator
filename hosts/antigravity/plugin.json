@@ -1,7 +1,7 @@
 {
   "name": "cross-agent-orchestrator",
   "displayName": "Cross-Agent Orchestrator",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Any-Agent Brain to Any-Agent Hands orchestrator for Antigravity — let any Brain model orchestrate external CLI workers (dsh, Claude Code, Codex, Gemini CLI) with persistent module-pinned sessions and dynamic model discovery.",
   "keywords": [
     "orchestrator",

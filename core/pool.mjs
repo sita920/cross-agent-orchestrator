@@ -1,8 +1,76 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { DEFAULT_CONFIG } from './config.mjs';
+
+const LOCK_STALE_MS = 15000;
+const LOCK_WAIT_MS = 2500;
+const SYNC_SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(SYNC_SLEEP_ARR, 0, 0, Math.max(1, ms));
+}
+
+function withPoolLock(poolFilePath, fn) {
+  const dir = stateRoot();
+  mkdirSync(dir, { recursive: true });
+  const lockPath = `${poolFilePath}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let acquired = false;
+
+  while (Date.now() <= deadline) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      closeSync(fd);
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      sleepSync(15);
+    }
+  }
+
+  if (!acquired) {
+    throw new Error(`Timed out waiting for pool lock: ${lockPath}`);
+  }
+
+  try {
+    return fn();
+  } finally {
+    try { rmSync(lockPath, { force: true }); } catch {}
+  }
+}
+
+export function normalizeScopePath(value) {
+  const raw = safeText(value);
+  if (!raw) return '';
+  const norm = resolve(raw);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+/**
+ * Shared scope resolution across Hook, MCP server, and Runner:
+ * explicit scopeKey -> normalized workspace/cwd path -> conversationId -> 'global'.
+ */
+export function resolveScopeKey({ scopeKey = '', cwd = '', conversationId = '' } = {}) {
+  const explicit = safeText(scopeKey);
+  if (explicit) return explicit;
+  const normCwd = normalizeScopePath(cwd);
+  if (normCwd) return normCwd;
+  const conv = safeText(conversationId);
+  if (conv) return conv;
+  return 'global';
+}
 
 function stateRoot() {
   const override = String(process.env.CROSS_ORCH_STATE_DIR || '').trim();
@@ -10,10 +78,12 @@ function stateRoot() {
 }
 
 function poolIdentity(scopeKey, options = {}) {
-  const scope = String(scopeKey || '').trim();
-  const cwd = String(options.cwd || process.cwd()).trim();
-  const raw = `${scope || cwd || 'global'}`;
-  const key = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const scope = resolveScopeKey({
+    scopeKey,
+    cwd: options.cwd,
+    conversationId: options.conversationId,
+  });
+  const key = createHash('sha256').update(scope).digest('hex').slice(0, 16);
   return {
     scopeKey: scope,
     key,
@@ -156,7 +226,7 @@ export function savePool(scopeKey = '', pool = {}, options = {}) {
     workers,
   };
   mkdirSync(stateRoot(), { recursive: true });
-  const tmpPath = `${identity.filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(3).toString('hex')}`;
+  const tmpPath = `${identity.filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(tmpPath, `${JSON.stringify(serialized, null, 2)}\n`, 'utf8');
   renameSync(tmpPath, identity.filePath);
   return { ...emptyPool(identity), ...serialized };
@@ -266,55 +336,58 @@ export function findReusableWorker(
  * Insert or update a session record, keyed by adapter + session id when known.
  */
 export function upsertWorker(scopeKey, record = {}, options = {}) {
-  const pool = loadPool(scopeKey, options);
-  const now = new Date().toISOString();
-  const adapter = safeText(record.adapter, 'cli') || 'cli';
-  const sessionId = safeText(record.sessionId);
-  const providedId = safeText(record.id);
-  const index = pool.workers.findIndex((worker) => {
-    if (sessionId && worker.adapter === adapter && worker.sessionId === sessionId) return true;
-    return Boolean(providedId && worker.id === providedId);
+  const identity = poolIdentity(scopeKey, options);
+  return withPoolLock(identity.filePath, () => {
+    const pool = loadPool(scopeKey, options);
+    const now = new Date().toISOString();
+    const adapter = safeText(record.adapter, 'cli') || 'cli';
+    const sessionId = safeText(record.sessionId);
+    const providedId = safeText(record.id);
+    const index = pool.workers.findIndex((worker) => {
+      if (sessionId && worker.adapter === adapter && worker.sessionId === sessionId) return true;
+      return Boolean(providedId && worker.id === providedId);
+    });
+
+    let entry;
+    if (index >= 0) {
+      const previous = pool.workers[index];
+      const mergedScopes = normalizeScopes([
+        ...(Array.isArray(record.ownedScopes) ? record.ownedScopes : []),
+        ...(Array.isArray(previous.ownedScopes) ? previous.ownedScopes : []),
+      ]);
+      entry = sanitizeWorker({
+        ...previous,
+        ...record,
+        id: previous.id,
+        sessionId: sessionId || previous.sessionId,
+        adapter,
+        ownedScopes: mergedScopes,
+        turns: record.turns ?? ((safeInt(previous.turns, 1) || 1) + 1),
+        createdAt: previous.createdAt,
+        lastActiveAt: now,
+      });
+      pool.workers[index] = entry;
+    } else {
+      const id = providedId || (
+        sessionId ? `ext-${adapter}-${sessionId}` : `ext-${adapter}-${randomBytes(4).toString('hex')}`
+      );
+      entry = sanitizeWorker({
+        ...record,
+        id,
+        sessionId,
+        adapter,
+        turns: record.turns ?? 1,
+        createdAt: safeText(record.createdAt) || now,
+        lastActiveAt: now,
+      });
+      if (entry) pool.workers.push(entry);
+    }
+
+    if (!entry) throw new Error('Cannot persist an empty worker record');
+    pool.updatedAt = now;
+    savePool(scopeKey, pool, options);
+    return entry;
   });
-
-  let entry;
-  if (index >= 0) {
-    const previous = pool.workers[index];
-    const mergedScopes = normalizeScopes([
-      ...(Array.isArray(record.ownedScopes) ? record.ownedScopes : []),
-      ...(Array.isArray(previous.ownedScopes) ? previous.ownedScopes : []),
-    ]);
-    entry = sanitizeWorker({
-      ...previous,
-      ...record,
-      id: previous.id,
-      sessionId: sessionId || previous.sessionId,
-      adapter,
-      ownedScopes: mergedScopes,
-      turns: record.turns ?? ((safeInt(previous.turns, 1) || 1) + 1),
-      createdAt: previous.createdAt,
-      lastActiveAt: now,
-    });
-    pool.workers[index] = entry;
-  } else {
-    const id = providedId || (
-      sessionId ? `ext-${adapter}-${sessionId}` : `ext-${adapter}-${randomBytes(4).toString('hex')}`
-    );
-    entry = sanitizeWorker({
-      ...record,
-      id,
-      sessionId,
-      adapter,
-      turns: record.turns ?? 1,
-      createdAt: safeText(record.createdAt) || now,
-      lastActiveAt: now,
-    });
-    if (entry) pool.workers.push(entry);
-  }
-
-  if (!entry) throw new Error('Cannot persist an empty worker record');
-  pool.updatedAt = now;
-  savePool(scopeKey, pool, options);
-  return entry;
 }
 
 function formatK(tokens) {

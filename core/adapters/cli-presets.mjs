@@ -1,3 +1,66 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+/**
+ * Reject leading `-` and ASCII control characters in CLI option values such as model/sessionId.
+ */
+export function assertSafeArgValue(value, label = 'argument') {
+  const str = String(value ?? '').trim();
+  if (!str) return '';
+  if (str.startsWith('-')) {
+    throw new Error(`Invalid ${label}: leading "-" is not allowed`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(str)) {
+    throw new Error(`Invalid ${label}: control characters are not allowed`);
+  }
+  return str;
+}
+
+function findCmdOnPath(cmdName) {
+  const pathEnv = process.env.PATH || '';
+  const dirs = pathEnv.split(';').map((s) => s.trim()).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = join(dir, /\.cmd$/i.test(cmdName) ? cmdName : `${cmdName}.cmd`);
+    if (existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
+/**
+ * Resolve Windows `.cmd` npm shims directly to node + underlying `.js` script so `shell: false` works.
+ */
+export function resolveWindowsCmdShim(cmdOrPath) {
+  const target = String(cmdOrPath || '').trim();
+  if (!target) return { command: target, baseArgs: [] };
+  if (process.platform !== 'win32') return { command: target, baseArgs: [] };
+
+  let cmdPath = '';
+  if (/[\\/]/.test(target)) {
+    if (/\.cmd$/i.test(target) && existsSync(target)) cmdPath = target;
+    else if (existsSync(`${target}.cmd`)) cmdPath = `${target}.cmd`;
+  } else {
+    cmdPath = findCmdOnPath(target);
+  }
+
+  if (!cmdPath) return { command: target, baseArgs: [] };
+  try {
+    const cmdDir = dirname(cmdPath);
+    const body = readFileSync(cmdPath, 'utf8');
+    const match = body.match(/%dp0%\\([^"'\r\n]+?\.(?:m?js|cjs))/i) || body.match(/%~dp0([^"'\r\n]+?\.(?:m?js|cjs))/i);
+    if (match) {
+      const rel = match[1].replace(/^[\\/]+/, '');
+      const jsPath = join(cmdDir, rel);
+      if (existsSync(jsPath)) {
+        const localNode = join(cmdDir, 'node.exe');
+        return { command: existsSync(localNode) ? localNode : process.execPath, baseArgs: [jsPath] };
+      }
+    }
+  } catch {
+    // fall back to original target
+  }
+  return { command: target, baseArgs: [] };
+}
+
 function parseJsonLines(stdout) {
   const events = [];
   for (const rawLine of String(stdout || '').split(/\r?\n/)) {
@@ -36,12 +99,14 @@ export const claudeAdapter = {
   name: 'claude',
   defaultContextWindow: 200000,
   resolveExecutable() {
-    return { command: String(process.env.CLAUDE_BIN || '').trim() || 'claude', baseArgs: [] };
+    return resolveWindowsCmdShim(String(process.env.CLAUDE_BIN || '').trim() || 'claude');
   },
   buildInvocation({ prompt, mode = 'exec', model = '', permission = 'workspace-write', sessionId = '' } = {}) {
+    const safeSession = assertSafeArgValue(sessionId, 'sessionId');
+    const safeModel = assertSafeArgValue(model, 'model');
     const args = ['-p', '--output-format', 'stream-json', '--verbose'];
-    if (sessionId) args.push('--resume', sessionId);
-    if (model) args.push('--model', model);
+    if (safeSession) args.push('--resume', safeSession);
+    if (safeModel) args.push('--model', safeModel);
     if (mode === 'research' || permission === 'read-only') {
       args.push('--permission-mode', 'plan');
     } else if (permission === 'danger-full-access') {
@@ -119,13 +184,15 @@ export const codexAdapter = {
   name: 'codex',
   defaultContextWindow: 200000,
   resolveExecutable() {
-    return { command: String(process.env.CODEX_BIN || '').trim() || 'codex', baseArgs: [] };
+    return resolveWindowsCmdShim(String(process.env.CODEX_BIN || '').trim() || 'codex');
   },
   buildInvocation({ prompt, mode = 'exec', model = '', permission = 'workspace-write', sessionId = '' } = {}) {
+    const safeSession = assertSafeArgValue(sessionId, 'sessionId');
+    const safeModel = assertSafeArgValue(model, 'model');
     const sandbox = mode === 'research' ? 'read-only' : (permission || 'workspace-write');
     const args = ['exec', '--json', '--sandbox', sandbox];
-    if (model) args.push('-m', model);
-    if (sessionId) args.push('resume', sessionId);
+    if (safeModel) args.push('-m', safeModel);
+    if (safeSession) args.push('resume', safeSession);
     args.push('-');
     return {
       args,
@@ -183,12 +250,14 @@ export const geminiAdapter = {
   name: 'gemini',
   defaultContextWindow: 1000000,
   resolveExecutable() {
-    return { command: String(process.env.GEMINI_BIN || '').trim() || 'gemini', baseArgs: [] };
+    return resolveWindowsCmdShim(String(process.env.GEMINI_BIN || '').trim() || 'gemini');
   },
   buildInvocation({ prompt, mode = 'exec', model = '', permission = 'workspace-write', sessionId = '' } = {}) {
+    const safeSession = assertSafeArgValue(sessionId, 'sessionId');
+    const safeModel = assertSafeArgValue(model, 'model');
     const args = ['-p', '', '--output-format', 'stream-json'];
-    if (sessionId) args.push('--resume', sessionId);
-    if (model) args.push('-m', model);
+    if (safeSession) args.push('--resume', safeSession);
+    if (safeModel) args.push('-m', safeModel);
     if (mode !== 'research' && permission !== 'read-only') args.push('--approval-mode', 'yolo');
     return {
       args,
@@ -256,15 +325,16 @@ export function createCustomAdapter(spec = {}, adapterName = 'custom') {
     resolveExecutable() {
       const command = typeof spec.command === 'string' ? spec.command.trim() : '';
       if (!command) throw new Error(`Custom adapter "${adapterName}" has no command`);
-      return { command, baseArgs: [] };
+      return resolveWindowsCmdShim(command);
     },
     buildInvocation({ prompt = '', cwd = process.cwd(), mode = 'exec', model = '', permission = 'workspace-write', sessionId = '' } = {}) {
       const effectivePermission = mode === 'research' ? 'read-only' : (permission || 'workspace-write');
-      const effectiveModel = model || spec.defaultModel || '';
+      const safeSession = assertSafeArgValue(sessionId, 'sessionId');
+      const effectiveModel = assertSafeArgValue(model || spec.defaultModel || '', 'model');
       const tokens = {
         prompt: String(prompt),
-        sessionId: String(sessionId || ''),
-        model: String(effectiveModel),
+        sessionId: safeSession,
+        model: effectiveModel,
         cwd: String(cwd),
         permission: String(effectivePermission),
         mode: String(mode),

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { extractDshProviderPatch, hasDshProviderInProfile } from '../discovery.mjs';
+import { assertSafeArgValue, resolveWindowsCmdShim } from './cli-presets.mjs';
 
 function compareVersionsDesc(a, b) {
   const left = String(a).replace(/^v/i, '').split('.').map((part) => Number.parseInt(part, 10) || 0);
@@ -87,7 +88,7 @@ export function resolveExecutable() {
 
   if (envBin) {
     if (/\.(m?js|cjs)$/i.test(envBin)) return { command: nodeExe, baseArgs: [envBin] };
-    return { command: envBin, baseArgs: [] };
+    return resolveWindowsCmdShim(envBin);
   }
 
   const binJs = findDshBinJs(aiManagerRoot);
@@ -96,7 +97,7 @@ export function resolveExecutable() {
   if (process.platform === 'win32') {
     const fromPath = resolveFromPathWrapper(aiManagerRoot);
     if (fromPath) return fromPath;
-    return { command: 'dsh.cmd', baseArgs: [] };
+    return resolveWindowsCmdShim('dsh.cmd');
   }
   return { command: 'dsh', baseArgs: [] };
 }
@@ -143,10 +144,12 @@ export function buildInvocation({
   tempDir,
   profilesDir,
 } = {}) {
+  const safeModel = assertSafeArgValue(model, 'model');
+  const safeSession = assertSafeArgValue(sessionId, 'sessionId');
   const effectivePerm = mode === 'research' ? 'read-only' : (permission || 'workspace-write');
   const patchYaml = buildPatchYaml({
     effectivePerm,
-    model,
+    model: safeModel,
     profilesDir: profilesDir || join(homedir(), '.dsh', 'profiles'),
   });
   const tempFiles = [];
@@ -159,7 +162,7 @@ export function buildInvocation({
       dir,
       `dsh-patch-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.yml`,
     );
-    writeFileSync(patchPath, patchYaml, 'utf8');
+    writeFileSync(patchPath, patchYaml, { encoding: 'utf8', mode: 0o600 });
     tempFiles.push(patchPath);
   }
 
@@ -167,7 +170,7 @@ export function buildInvocation({
     'headless',
     ...(patchPath ? ['--patch', patchPath] : []),
     '--json',
-    ...(sessionId ? ['--session-id', sessionId] : []),
+    ...(safeSession ? ['--session-id', safeSession] : []),
     '-',
   ];
 
