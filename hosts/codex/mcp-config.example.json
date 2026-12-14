@@ -1,0 +1,14 @@
+{
+  "_comment": "Generic MCP host config (Codex CLI / Gemini CLI / Cursor / Windsurf). Replace /path/to/cross-agent-orchestrator with your clone or global npm install path, or run `npx cross-orch-install codex`.",
+  "mcpServers": {
+    "cross-agent-orchestrator": {
+      "command": "node",
+      "args": [
+        "/path/to/cross-agent-orchestrator/core/mcp-server.mjs"
+      ],
+      "env": {
+        "CROSS_ORCH_HOST": "codex"
+      }
+    }
+  }
+}

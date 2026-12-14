@@ -1,0 +1,14 @@
+{
+  "_comment": "Antigravity MCP config. For standalone installs, run `npx cross-orch-install antigravity` to write resolved paths.",
+  "mcpServers": {
+    "cross-agent-orchestrator": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/../../core/mcp-server.mjs"
+      ],
+      "env": {
+        "CROSS_ORCH_HOST": "antigravity"
+      }
+    }
+  }
+}

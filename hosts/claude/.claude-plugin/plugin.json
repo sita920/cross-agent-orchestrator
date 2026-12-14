@@ -1,0 +1,11 @@
+{
+  "name": "cross-agent-orchestrator",
+  "version": "1.0.0",
+  "description": "Any-Agent Brain to Any-Agent Hands orchestrator for Claude Code — delegate tasks to external CLI workers with persistent module-pinned sessions and dynamic model discovery.",
+  "author": {
+    "name": "cross-agent-orchestrator contributors"
+  },
+  "license": "MIT",
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json"
+}

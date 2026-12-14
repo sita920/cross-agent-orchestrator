@@ -1,0 +1,409 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const TEST_ROOT = join(tmpdir(), `cross-orch-test-${process.pid}-${Date.now()}`);
+const TEST_CFG_PATH = join(TEST_ROOT, 'config.json');
+const TEST_STATE_DIR = join(TEST_ROOT, 'pools');
+const TEST_LOG_DIR = join(TEST_ROOT, 'logs');
+
+mkdirSync(TEST_STATE_DIR, { recursive: true });
+mkdirSync(TEST_LOG_DIR, { recursive: true });
+
+const prevConfigEnv = process.env.CROSS_ORCH_CONFIG;
+const prevStateEnv = process.env.CROSS_ORCH_STATE_DIR;
+const prevWorkerEnv = process.env.CROSS_ORCH_WORKER;
+
+process.env.CROSS_ORCH_CONFIG = TEST_CFG_PATH;
+process.env.CROSS_ORCH_STATE_DIR = TEST_STATE_DIR;
+delete process.env.CROSS_ORCH_WORKER;
+
+const { loadConfig, saveConfig } = await import('../core/config.mjs');
+const {
+  discoverAgentCatalog,
+  discoverDshCatalog,
+  extractDshProviderPatch,
+  getAgentCatalog,
+} = await import('../core/discovery.mjs');
+const { getAdapter, listBuiltInAdapters } = await import('../core/adapters/index.mjs');
+const { findReusableWorker } = await import('../core/pool.mjs');
+const { dispatchExternalWorker } = await import('../core/runner.mjs');
+const { apply: applyDshPlugin } = await import('../hosts/dsh/index.mjs');
+
+function testEnv(extra = {}) {
+  const env = { ...process.env, CROSS_ORCH_CONFIG: TEST_CFG_PATH, CROSS_ORCH_STATE_DIR: TEST_STATE_DIR, ...extra };
+  if (extra.CROSS_ORCH_WORKER === undefined) delete env.CROSS_ORCH_WORKER;
+  return env;
+}
+
+async function runMcpRoundtrip() {
+  const serverPath = join(ROOT, 'core', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    cwd: TEST_ROOT,
+    env: testEnv(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+  const responses = new Map();
+  const waiters = new Map();
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed);
+    if (msg.id !== undefined && msg.id !== null) {
+      responses.set(msg.id, msg);
+      const resolveWaiter = waiters.get(msg.id);
+      if (resolveWaiter) {
+        waiters.delete(msg.id);
+        resolveWaiter(msg);
+      }
+    }
+  });
+
+  const request = (id, method, params = {}) => new Promise((resolveReq, rejectReq) => {
+    const timer = setTimeout(() => rejectReq(new Error(`MCP timeout for ${method}: ${stderr}`)), 10000);
+    waiters.set(id, (msg) => {
+      clearTimeout(timer);
+      resolveReq(msg);
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+  });
+
+  const notify = (method, params = {}) => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  };
+
+  try {
+    const initRes = await request(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0.0' },
+    });
+    assert.equal(initRes.result?.serverInfo?.name, 'cross-agent-orchestrator');
+    notify('notifications/initialized');
+
+    const listRes = await request(2, 'tools/list');
+    const names = (listRes.result?.tools || []).map((t) => t.name).sort();
+    assert.deepEqual(names, ['orch_config', 'orch_dispatch', 'orch_list_agents', 'orch_list_models', 'orch_pool']);
+
+    const agentsRes = await request(3, 'tools/call', { name: 'orch_list_agents', arguments: {} });
+    assert.ok(!agentsRes.result?.isError);
+    assert.ok(Array.isArray(agentsRes.result?.structuredContent?.agents));
+
+    const cfgRes = await request(4, 'tools/call', {
+      name: 'orch_config',
+      arguments: { scopeKey: 'mcp-scope', patch: { strictBrain: true } },
+    });
+    assert.equal(cfgRes.result?.structuredContent?.config?.strictBrain, true);
+
+    const poolRes = await request(5, 'tools/call', {
+      name: 'orch_pool',
+      arguments: { scopeKey: 'mcp-scope' },
+    });
+    assert.ok(String(poolRes.result?.content?.[0]?.text || '').includes('[ORCH POOL]'));
+  } finally {
+    rl.close();
+    child.stdin.end();
+    await new Promise((resolveClose) => {
+      const killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolveClose(); }, 3000);
+      child.on('close', () => { clearTimeout(killTimer); resolveClose(); });
+    });
+  }
+}
+
+try {
+  // (a) core/config.mjs
+  const defCfg = loadConfig();
+  assert.equal(defCfg.strictBrain, false);
+  assert.equal(defCfg.enabled, true);
+  assert.equal(defCfg.defaultAgent, 'dsh');
+  assert.equal(defCfg.defaultPermission, 'workspace-write');
+
+  const toggled = saveConfig({ strictBrain: true });
+  assert.equal(toggled.strictBrain, true);
+  assert.equal(loadConfig().strictBrain, true);
+
+  const scoped = saveConfig({ strictBrain: false, defaultAgent: 'codex' }, 'proj-scope');
+  assert.equal(scoped.strictBrain, false);
+  assert.equal(scoped.defaultAgent, 'codex');
+  assert.equal(loadConfig().strictBrain, true, 'scope override must not overwrite global strictBrain');
+
+  // Reset global strictBrain for subsequent checks
+  saveConfig({ strictBrain: false });
+
+  // (b) core/discovery.mjs (synthetic profiles + zero-secret audit)
+  const synthProfiles = join(TEST_ROOT, 'dsh-profiles');
+  mkdirSync(join(synthProfiles, 'headless'), { recursive: true });
+  mkdirSync(join(synthProfiles, 'desktop'), { recursive: true });
+  writeFileSync(
+    join(synthProfiles, 'headless', 'cordis.patch.yml'),
+    [
+      '- id: llm-pi-ai',
+      '  config:',
+      '    providers:',
+      '      primary:',
+      '        apiKey: mock-api-key-headless-001',
+      '        baseURL: https://private-headless.example/v1',
+      '        models:',
+      '          - id: m-fast',
+      '            name: Fast Model',
+      '            contextWindow: 256000',
+      '- id: agent-default-model',
+      '  config:',
+      '    provider: primary',
+      '    model: m-fast',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  writeFileSync(
+    join(synthProfiles, 'desktop', 'cordis.patch.yml'),
+    [
+      '- id: llm-pi-ai',
+      '  config:',
+      '    providers:',
+      '      secondary:',
+      '        apiKey: mock-api-key-desktop-999',
+      '        baseURL: https://private-desktop.example/v1',
+      '        defaultContextWindow: 512000',
+      '        models:',
+      '          - id: m-deep',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const dshCat = discoverDshCatalog({ profilesDir: synthProfiles, dshInstalled: true });
+  assert.equal(dshCat.installed, true);
+  assert.equal(dshCat.defaultModel?.id, 'primary:m-fast');
+  assert.equal(dshCat.models.length, 2);
+  assert.equal(dshCat.models[1].contextWindow, 512000);
+
+  const agentCat = discoverAgentCatalog(
+    { customAgents: { mybot: { command: process.execPath, defaultModel: 'bot-1', contextWindow: 128000 } } },
+    { profilesDir: synthProfiles, dshInstalled: true, homedir: TEST_ROOT },
+  );
+  const serializedCat = JSON.stringify({ dshCat, agentCat });
+  for (const leak of ['mock-api-key', 'private-headless', 'private-desktop', 'apiKey', 'baseURL']) {
+    assert.ok(!serializedCat.includes(leak), `discovery leaked ${leak}`);
+  }
+  assert.ok(extractDshProviderPatch('secondary', { profilesDir: synthProfiles }).includes('secondary:'));
+
+  const cached1 = getAgentCatalog(false, 'cache-scope');
+  const cached2 = getAgentCatalog(false, 'cache-scope');
+  assert.equal(cached1, cached2);
+
+  // (c) core/adapters/*
+  assert.deepEqual(listBuiltInAdapters().sort(), ['claude', 'codex', 'dsh', 'gemini']);
+
+  const dshAdapter = getAdapter('dsh');
+  const patchDir = join(TEST_ROOT, 'patch-tmp');
+  const invDsh = dshAdapter.buildInvocation({
+    prompt: 'hello',
+    cwd: TEST_ROOT,
+    mode: 'exec',
+    model: 'secondary:m-deep',
+    permission: 'workspace-write',
+    tempDir: patchDir,
+    profilesDir: synthProfiles,
+  });
+  assert.equal(invDsh.env.DSH_PERMISSION_MODE, 'workspace-write');
+  assert.ok(invDsh.args.indexOf('--patch') < invDsh.args.indexOf('--json'));
+  const patchBody = readFileSync(invDsh.tempFiles[0], 'utf8');
+  assert.ok(patchBody.includes('secondary:') && patchBody.includes('provider: "secondary"') && patchBody.includes('policy: never'));
+  rmSync(invDsh.tempFiles[0], { force: true });
+
+  const invDshDefault = dshAdapter.buildInvocation({
+    prompt: 'read',
+    cwd: TEST_ROOT,
+    mode: 'research',
+    model: '',
+    permission: 'workspace-write',
+    tempDir: patchDir,
+    profilesDir: synthProfiles,
+  });
+  assert.equal(invDshDefault.env.DSH_PERMISSION_MODE, 'read-only');
+  assert.ok(!readFileSync(invDshDefault.tempFiles[0], 'utf8').includes('agent-default-model'));
+  rmSync(invDshDefault.tempFiles[0], { force: true });
+
+  const dshOut = dshAdapter.parseOutput(
+    '{"type":"session","sessionId":"dsh-s1"}\n{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"inputTokens":20,"cacheReadTokens":80,"outputTokens":5,"totalTokens":105}}\n{"type":"final","text":"OK"}\n',
+    '',
+    0,
+  );
+  assert.equal(dshOut.sessionId, 'dsh-s1');
+  assert.equal(dshOut.contextTokens, 105);
+  assert.equal(dshOut.text, 'OK');
+
+  const claudeAdapter = getAdapter('claude');
+  assert.ok(claudeAdapter.buildInvocation({ prompt: 'p', mode: 'research', sessionId: 'c1', model: 'sonnet' }).args.includes('plan'));
+  assert.equal(claudeAdapter.parseOutput('{"type":"result","session_id":"c1","result":"c-ok","usage":{"input_tokens":50,"output_tokens":10}}\n', '', 0).text, 'c-ok');
+
+  const codexAdapter = getAdapter('codex');
+  assert.ok(codexAdapter.buildInvocation({ prompt: 'p', mode: 'exec', sessionId: 'x1', model: 'o3' }).args.includes('resume'));
+  assert.equal(codexAdapter.parseOutput('{"thread_id":"x1","type":"item.completed","item":{"type":"agent_message","text":"x-ok"}}\n', '', 0).sessionId, 'x1');
+
+  const geminiAdapter = getAdapter('gemini');
+  assert.ok(geminiAdapter.buildInvocation({ prompt: 'p', mode: 'exec', sessionId: 'g1', model: 'gemini-2.5-pro' }).args.includes('yolo'));
+  assert.equal(geminiAdapter.parseOutput('{"session_id":"g1","type":"result","response":"g-ok","stats":{"total_tokens":300}}\n', '', 0).contextTokens, 300);
+
+  const customAdapter = getAdapter('bot', {
+    bot: { command: 'bot-cli', args: ['run', '--cwd', '{{cwd}}'], resumeArgs: ['--resume', '{{sessionId}}'], modelFlag: '--model' },
+  });
+  assert.deepEqual(customAdapter.buildInvocation({ prompt: 'p', cwd: '/repo', sessionId: 'b1', model: 'm1' }).args, ['run', '--cwd', '/repo', '--resume', 'b1', '--model', 'm1']);
+  assert.equal(customAdapter.parseOutput('plain\n', '', 0).text, 'plain');
+
+  // (d) core/runner.mjs + core/pool.mjs (CROSS_ORCH_WORKER=1, <=15L/<=800c, cwd reuse, fresh)
+  const mockWorkerPath = join(TEST_ROOT, 'mock-worker.mjs');
+  writeFileSync(
+    mockWorkerPath,
+    [
+      "import { readFileSync } from 'node:fs';",
+      'const args = process.argv.slice(2);',
+      "const sidIdx = args.indexOf('--session-id');",
+      "const passedSid = sidIdx >= 0 ? args[sidIdx + 1] : '';",
+      "const prompt = readFileSync(0, 'utf8').trim();",
+      "const sid = passedSid || ('mock-' + Math.random().toString(36).slice(2, 8));",
+      "const workerFlag = process.env.CROSS_ORCH_WORKER || 'unset';",
+      "console.log(JSON.stringify({ type: 'session', sessionId: sid, model: 'mock-m' }));",
+      "const big = '```js\\nconst a = 1;\\n```\\n' + Array.from({ length: 25 }, (_, i) => `L${i} W=${workerFlag} ` + 'x'.repeat(80)).join('\\n');",
+      "const text = prompt.includes('LONG') ? big : `W=${workerFlag} SID=${sid} PREV=${passedSid || 'none'}`;",
+      "console.log(JSON.stringify({ type: 'status', phase: 'step_end', turn: 1, step: 1, usage: { inputTokens: 1000, outputTokens: 10, totalTokens: 1010 } }));",
+      "console.log(JSON.stringify({ type: 'final', text }));",
+    ].join('\n'),
+    'utf8',
+  );
+
+  const cwdA = join(TEST_ROOT, 'ws-a');
+  const cwdB = join(TEST_ROOT, 'ws-b');
+  mkdirSync(cwdA, { recursive: true });
+  mkdirSync(cwdB, { recursive: true });
+
+  const run1 = await dispatchExternalWorker({
+    scopeKey: 'runner-scope',
+    adapter: 'dsh',
+    role: 'DSH [core]',
+    cwd: cwdA,
+    prompt: 'LONG check',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(run1.ok, true);
+  assert.ok(run1.summary.includes('W=1'), 'child env must include CROSS_ORCH_WORKER=1');
+  assert.ok(run1.report.split('\n').length <= 15 && run1.report.length <= 800, 'report must stay compact');
+  assert.ok(!run1.report.includes('```'), 'report must strip code fences');
+  assert.ok(existsSync(run1.logPath));
+
+  // Turn 2: same role + same cwd -> reuse sessionId
+  const run2 = await dispatchExternalWorker({
+    scopeKey: 'runner-scope',
+    adapter: 'dsh',
+    role: 'DSH [core]',
+    cwd: cwdA,
+    prompt: 'second',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(run2.sessionId, run1.sessionId);
+  assert.equal(run2.turns, 2);
+
+  // Turn 3: same role + DIFFERENT cwd -> fresh session (must not reuse cwdA sessionId)
+  const run3 = await dispatchExternalWorker({
+    scopeKey: 'runner-scope',
+    adapter: 'dsh',
+    role: 'DSH [core]',
+    cwd: cwdB,
+    prompt: 'other dir',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.notEqual(run3.sessionId, run1.sessionId);
+  assert.equal(run3.turns, 1);
+
+  // Turn 4: fresh: true on same cwd -> fresh session
+  const run4 = await dispatchExternalWorker({
+    scopeKey: 'runner-scope',
+    adapter: 'dsh',
+    role: 'DSH [core]',
+    cwd: cwdA,
+    fresh: true,
+    prompt: 'rotate',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.notEqual(run4.sessionId, run1.sessionId);
+
+  // Unit check on findReusableWorker cwd matching
+  const fakePool = {
+    workers: [{ sessionId: 's-a', role: 'R', adapter: 'dsh', cwd: cwdA, contextWindow: 200000, contextTokens: 1000, lastActiveAt: new Date().toISOString() }],
+  };
+  assert.equal(findReusableWorker(fakePool, { role: 'R', adapter: 'dsh', cwd: cwdA })?.sessionId, 's-a');
+  assert.equal(findReusableWorker(fakePool, { role: 'R', adapter: 'dsh', cwd: cwdB }), null);
+
+  // (e) core/mcp-server.mjs stdio roundtrip
+  await runMcpRoundtrip();
+
+  // (f) hosts/dsh/index.mjs mock Cordis ctx + anti-recursion
+  const registeredTools = [];
+  const registeredSections = [];
+  const mockCtx = {
+    tools: { register: (tool) => registeredTools.push(tool) },
+    systemPrompt: { section: (sec) => registeredSections.push(sec) },
+  };
+  await applyDshPlugin(mockCtx);
+  assert.equal(registeredTools.length, 5);
+  assert.equal(registeredSections.length, 1);
+  assert.ok(registeredSections[0].text().includes('Tool-Ready Mode'));
+
+  const orchCfgTool = registeredTools.find((t) => t.name === 'orch_config');
+  await orchCfgTool.execute({ strictBrain: true });
+  assert.ok(registeredSections[0].text().includes('Strict Brain-Hands Separation'));
+
+  const workerTools = [];
+  const workerSections = [];
+  process.env.CROSS_ORCH_WORKER = '1';
+  await applyDshPlugin({
+    tools: { register: (tool) => workerTools.push(tool) },
+    systemPrompt: { section: (sec) => workerSections.push(sec) },
+  });
+  delete process.env.CROSS_ORCH_WORKER;
+  assert.equal(workerTools.length, 0, 'CROSS_ORCH_WORKER=1 must skip tool registration');
+  assert.equal(workerSections.length, 0, 'CROSS_ORCH_WORKER=1 must skip systemPrompt registration');
+
+  // (g) bin/run-worker.mjs & bin/install.mjs --dry-run
+  const agentsCliOut = execFileSync(process.execPath, [join(ROOT, 'bin', 'run-worker.mjs'), '--list-agents', '--json'], {
+    env: testEnv(),
+    encoding: 'utf8',
+  });
+  const parsedAgents = JSON.parse(agentsCliOut);
+  assert.ok(parsedAgents.agents.some((a) => a.id === 'dsh'));
+  assert.ok(!agentsCliOut.includes('apiKey') && !agentsCliOut.includes('baseURL'));
+
+  for (const target of ['dsh', 'claude', 'codex', 'gemini', 'antigravity']) {
+    const out = execFileSync(process.execPath, [join(ROOT, 'bin', 'install.mjs'), '--dry-run', '--target', target], {
+      env: testEnv(),
+      encoding: 'utf8',
+    });
+    assert.ok(out.trim().length > 0, `install --dry-run --target ${target} must emit output`);
+  }
+
+  console.log('ALL_CROSS_ORCH_TESTS_PASSED');
+} finally {
+  if (prevConfigEnv === undefined) delete process.env.CROSS_ORCH_CONFIG;
+  else process.env.CROSS_ORCH_CONFIG = prevConfigEnv;
+  if (prevStateEnv === undefined) delete process.env.CROSS_ORCH_STATE_DIR;
+  else process.env.CROSS_ORCH_STATE_DIR = prevStateEnv;
+  if (prevWorkerEnv === undefined) delete process.env.CROSS_ORCH_WORKER;
+  else process.env.CROSS_ORCH_WORKER = prevWorkerEnv;
+  rmSync(TEST_ROOT, { recursive: true, force: true });
+}

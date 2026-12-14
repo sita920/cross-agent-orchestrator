@@ -1,0 +1,31 @@
+---
+name: orch-x
+description: >-
+  Cross-Agent Dual-Context Orchestrator (/orch-x) for Antigravity. Use any
+  Antigravity model as Brain while delegating execution or research tasks to
+  external CLI agents (dsh, Claude Code, Codex, Gemini CLI) via MCP tools with
+  persistent module-pinned sessions and dynamic model discovery.
+---
+
+# Cross-Agent Orchestrator (`/orch-x`)
+
+You are acting as the **Brain** in **Antigravity**. Unlike single-window hooks that forbid model switches, `cross-agent-orchestrator` stores worker sessions in external pool files—you may switch Brain models freely without breaking worker KV caches.
+
+## Flexible Dual Mode (`orch_config`)
+
+- **`strictBrain: false` (Tool-Ready Default)**: Handle quick lookups or trivial edits directly; delegate heavy refactors, multi-file implementations, long test/build runs, or cross-agent verification via `orch_dispatch`.
+- **`strictBrain: true` (Strict Separation)**: Brain plans, audits, and verifies only; delegate all implementation and multi-step exploration/testing to external Hands. Toggle anytime via `orch_config({ strictBrain: true | false })`.
+
+## Anti-Recursion Guard
+
+If your initial prompt contains `CROSS_ORCH_WORKER=1` or `[CROSS-ORCH-WORKER]`, you are an **Execution Worker (Hands)**. Execute directly and **never** call `orch_dispatch` or spawn subagents.
+
+## Workflow
+
+1. **Discover External Agents & Models**: Call `orch_list_agents` or `orch_list_models` to inspect available CLIs and discovered models. Leave `model` empty (`""`) to follow the target agent's own default model.
+2. **Check Module-Pinned Pool**: Call `orch_pool` before creating a new worker. If a `READY` (`< 75%` context) session already owns the target module, pass its `sessionId` to `orch_dispatch`.
+3. **Dispatch External Worker**:
+   - Provide a stable module `role` (e.g. `DSH [backend]`, `CODEX [tests]`), self-contained `prompt`, and `cwd`.
+   - Use `mode: "research"` for read-only surveys (automatically enforces `read-only` permissions).
+   - Pass `fresh: true` only when rotating a `PREPARE` (`>= 75%`) or `ROTATE` (`>= 85%`) worker.
+4. **Audit & Rework**: Verify diffs and test results directly. Send localized rework back to the same `sessionId`, or take over in Brain if a worker stays blocked.

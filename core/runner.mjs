@@ -1,0 +1,339 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { getAdapter } from './adapters/index.mjs';
+import { loadConfig } from './config.mjs';
+import { getAgentCatalog } from './discovery.mjs';
+import {
+  computeWorkerStatus,
+  findReusableWorker,
+  loadPool,
+  upsertWorker,
+} from './pool.mjs';
+
+const MAX_REPORT_LINES = 15;
+const MAX_REPORT_CHARS = 800;
+
+function safeText(value, fallback = '') {
+  return typeof value === 'string' ? value.trim() : fallback;
+}
+
+function formatK(tokens) {
+  if (!tokens || tokens <= 0) return '<1k';
+  if (tokens < 1000) return `${tokens}`;
+  return `~${Math.round(tokens / 1000)}k`;
+}
+
+function oneLine(value, max = 220) {
+  return String(value || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+function resolveContextWindow(catalog, adapter, model, cfg) {
+  const agent = catalog?.agents?.find((entry) => entry.id === adapter.name);
+  if (model) {
+    const wanted = String(model).trim();
+    const match = (agent?.models || []).find((entry) => (
+      entry.id === wanted || entry.modelId === wanted
+    ));
+    if (match && Number(match.contextWindow) > 0) return Math.round(Number(match.contextWindow));
+  }
+  if (agent?.defaultModel && Number(agent.defaultModel.contextWindow) > 0) {
+    return Math.round(Number(agent.defaultModel.contextWindow));
+  }
+  if (Number(cfg.contextWindow) > 0) return Math.round(Number(cfg.contextWindow));
+  return Number(adapter.defaultContextWindow) || 200000;
+}
+
+function resolveCommand(adapter, override) {
+  const raw = safeText(override);
+  if (!raw) return adapter.resolveExecutable();
+  if (/\.(m?js|cjs)$/i.test(raw)) return { command: process.execPath, baseArgs: [raw] };
+  return { command: raw, baseArgs: [] };
+}
+
+function runProcess({ command, args, cwd, env, stdinText, timeoutSec }) {
+  return new Promise((resolveRun) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let killTimer = null;
+
+    const child = spawn(command, args, {
+      cwd,
+      env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const finish = (code, spawnError = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (spawnError && !stderr.includes(spawnError)) {
+        stderr = stderr ? `${stderr}\n${spawnError}` : spawnError;
+      }
+      resolveRun({
+        exitCode: timedOut ? 124 : (typeof code === 'number' ? code : 1),
+        stdout,
+        stderr,
+        timedOut,
+      });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGTERM'); } catch {}
+      killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+      }, 3000);
+    }, Math.max(1, Number(timeoutSec) || 300) * 1000);
+
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => finish(1, error.message));
+    child.on('close', (code) => finish(code));
+    child.stdin.on('error', () => {});
+    child.stdin.end(stdinText || '');
+  });
+}
+
+function compressBody(text) {
+  const lines = String(text || '')
+    .replace(/```+/g, '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('```'));
+  const output = [];
+  let previousBlank = false;
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const blank = !line.trim();
+    if (blank) {
+      if (!previousBlank && output.length > 0) output.push('');
+      previousBlank = true;
+    } else {
+      output.push(line);
+      previousBlank = false;
+    }
+  }
+  while (output.length > 0 && !output[output.length - 1]) output.pop();
+  return output;
+}
+
+function formatMicroReport({ adapter, role, sessionId, exitCode, model, status, logPath, bodyText, errorText }) {
+  const safeRole = oneLine(role, 34) || 'Worker';
+  const header = oneLine(
+    `[EXT-WORKER] ${adapter} role=${safeRole} session=${oneLine(sessionId, 36) || 'none'} exit=${exitCode} model=${oneLine(model, 36) || 'default'} ctx=${status.pct}% (${formatK(status.contextTokens)}) ${status.status} turns=${status.turns}`,
+    300,
+  );
+  const footer = [];
+  if (errorText) footer.push(`Error: ${oneLine(errorText, 150).replace(/```+/g, '')}`);
+  if (logPath) footer.push(`Log: ${logPath}`);
+  const maxBodyLines = Math.max(0, MAX_REPORT_LINES - 1 - footer.length);
+  const bodyBudget = Math.max(0, MAX_REPORT_CHARS - header.length - footer.reduce((sum, line) => sum + line.length + 1, 0) - 1);
+  const body = [];
+  let used = 0;
+  for (const line of compressBody(bodyText)) {
+    if (body.length >= maxBodyLines) break;
+    if (used + line.length + 1 > bodyBudget) {
+      const room = bodyBudget - used - 4;
+      if (room >= 8) body.push(`${line.slice(0, room)}...`);
+      break;
+    }
+    body.push(line);
+    used += line.length + 1;
+  }
+  let report = [header, ...body, ...footer].join('\n');
+  if (report.length > MAX_REPORT_CHARS) report = `${report.slice(0, MAX_REPORT_CHARS - 3)}...`;
+  return report;
+}
+
+/**
+ * Dispatch one prompt to an external CLI worker, reusing a READY session when
+ * appropriate. CROSS_ORCH_WORKER is always injected to prevent dsh recursion.
+ */
+export async function dispatchExternalWorker(options = {}) {
+  const scopeKey = safeText(options.scopeKey);
+  const cfg = loadConfig(scopeKey);
+  const cwd = resolve(safeText(options.cwd) || process.cwd());
+  const adapterName = (safeText(options.adapter) || cfg.defaultAgent || 'dsh').toLowerCase();
+  const role = safeText(options.role) || 'External Worker';
+  const mode = options.mode === 'research' ? 'research' : 'exec';
+  const model = safeText(options.model ?? cfg.defaultModel);
+  const permission = safeText(options.permission)
+    || (mode === 'research' ? 'read-only' : cfg.defaultPermission);
+  const timeoutSec = Math.max(1, Number(options.timeoutSec) || 300);
+  const adapter = getAdapter(adapterName, cfg.customAgents);
+  const catalog = getAgentCatalog(false, scopeKey);
+  const contextWindow = Number(options.contextWindow) > 0
+    ? Math.round(Number(options.contextWindow))
+    : resolveContextWindow(catalog, adapter, model, cfg);
+  const poolOptions = { cwd };
+  const pool = loadPool(scopeKey, poolOptions);
+
+  let sessionId = safeText(options.sessionId);
+  if (!sessionId && !options.fresh) {
+    const reusable = findReusableWorker(pool, { role, adapter: adapterName, cwd, cfg });
+    sessionId = reusable?.sessionId || '';
+  }
+
+  const logsDir = resolve(safeText(options.logDir) || join(homedir(), '.cross-agent-orchestrator', 'logs'));
+  mkdirSync(logsDir, { recursive: true });
+
+  const { command, baseArgs } = resolveCommand(adapter, options.adapterCmdOverride);
+  const invocation = adapter.buildInvocation({
+    prompt: String(options.prompt ?? ''),
+    cwd,
+    mode,
+    model,
+    permission,
+    sessionId,
+    tempDir: logsDir,
+  });
+  const finalArgs = [...baseArgs, ...invocation.args];
+  const env = { ...invocation.env, CROSS_ORCH_WORKER: '1' };
+
+  let runResult;
+  try {
+    runResult = await runProcess({
+      command,
+      args: finalArgs,
+      cwd,
+      env,
+      stdinText: invocation.stdinText,
+      timeoutSec,
+    });
+  } finally {
+    for (const tmp of invocation.tempFiles || []) {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const safeRoleFile = role.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'worker';
+  const logPath = join(
+    logsDir,
+    `${stamp}-${adapterName}-${safeRoleFile}-${randomBytes(3).toString('hex')}.log`,
+  );
+  const logText = [
+    `# adapter=${adapterName} role=${role} mode=${mode} cwd=${cwd} exit=${runResult.exitCode} timedOut=${runResult.timedOut}`,
+    `# command=${command} ${finalArgs.join(' ')}`,
+    '=== STDOUT ===',
+    runResult.stdout,
+    '=== STDERR ===',
+    runResult.stderr,
+  ].join('\n');
+  try {
+    writeFileSync(logPath, logText, 'utf8');
+  } catch {
+    // The structured result still carries process output even if logging fails.
+  }
+
+  let parsed;
+  try {
+    parsed = adapter.parseOutput(runResult.stdout, runResult.stderr, runResult.exitCode);
+  } catch (error) {
+    parsed = {
+      sessionId: '',
+      text: '',
+      errors: [error?.message || String(error)],
+      turn: 1,
+      steps: 0,
+      actualModel: '',
+      contextTokens: 0,
+      usage: null,
+      exitCode: runResult.exitCode,
+    };
+  }
+
+  const effectiveSessionId = safeText(parsed.sessionId) || sessionId;
+  const previous = effectiveSessionId
+    ? pool.workers.find((worker) => worker.adapter === adapterName && worker.sessionId === effectiveSessionId)
+    : null;
+  const contextTokens = Number(parsed.contextTokens) > 0
+    ? Number(parsed.contextTokens)
+    : (Number(previous?.contextTokens) || 0);
+  const turns = previous ? (Number(previous.turns) || 1) + 1 : 1;
+  const preliminaryStatus = computeWorkerStatus({ contextWindow, contextTokens }, cfg);
+  const now = new Date().toISOString();
+
+  let entry;
+  try {
+    entry = upsertWorker(scopeKey, {
+      ...(previous || {}),
+      sessionId: effectiveSessionId,
+      adapter: adapterName,
+      role,
+      requestedModel: model,
+      actualModel: parsed.actualModel || previous?.actualModel || '',
+      mode,
+      cwd,
+      contextWindow,
+      contextTokens,
+      turns,
+      contextHeavy: preliminaryStatus.status === 'ROTATE',
+      lastExitCode: runResult.exitCode,
+      lastLogPath: logPath,
+      lastActiveAt: now,
+    }, poolOptions);
+  } catch {
+    entry = {
+      ...(previous || {}),
+      sessionId: effectiveSessionId,
+      adapter: adapterName,
+      role,
+      requestedModel: model,
+      actualModel: parsed.actualModel || '',
+      contextWindow,
+      contextTokens,
+      turns,
+    };
+  }
+
+  const computed = computeWorkerStatus(entry, cfg);
+  const status = { ...computed, turns };
+  const error = runResult.timedOut
+    ? `Timed out after ${timeoutSec}s`
+    : (parsed.errors?.[0]
+      || (runResult.exitCode !== 0 ? `Exited with code ${runResult.exitCode}` : ''));
+  const ok = !runResult.timedOut && runResult.exitCode === 0 && !(parsed.errors?.length);
+  const summary = oneLine(parsed.text, 1200);
+  const report = formatMicroReport({
+    adapter: adapterName,
+    role,
+    sessionId: effectiveSessionId,
+    exitCode: runResult.exitCode,
+    model: parsed.actualModel || model,
+    status,
+    logPath,
+    bodyText: parsed.text,
+    errorText: error,
+  });
+
+  return {
+    ok,
+    exitCode: runResult.exitCode,
+    timedOut: runResult.timedOut,
+    adapter: adapterName,
+    role,
+    sessionId: effectiveSessionId,
+    model: parsed.actualModel || model,
+    contextTokens: status.contextTokens,
+    contextWindow: status.contextWindow,
+    pct: status.pct,
+    status: status.status,
+    turns,
+    summary,
+    logPath,
+    error,
+    report,
+  };
+}

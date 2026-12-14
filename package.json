@@ -1,0 +1,62 @@
+{
+  "name": "cross-agent-orchestrator",
+  "version": "1.0.0",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/sita920/cross-agent-orchestrator#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sita920/cross-agent-orchestrator.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sita920/cross-agent-orchestrator/issues"
+  },
+  "description": "Any-Agent Brain to Any-Agent Hands orchestrator plugin — install into DeepSeek Harness (dsh), Claude Code, Codex, Gemini CLI, or Antigravity to let any host model orchestrate external CLI agents with persistent module-pinned sessions and dynamic model discovery.",
+  "main": "./hosts/dsh/index.mjs",
+  "scripts": {
+    "test": "node tests/run-tests.mjs"
+  },
+  "exports": {
+    ".": "./hosts/dsh/index.mjs",
+    "./dsh": "./hosts/dsh/index.mjs",
+    "./core": "./core/runner.mjs",
+    "./mcp": "./core/mcp-server.mjs"
+  },
+  "bin": {
+    "cross-orch": "./bin/run-worker.mjs",
+    "cross-orch-mcp": "./core/mcp-server.mjs",
+    "cross-orch-install": "./bin/install.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./hosts/dsh/cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "cordis": ">=4.0.0",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "peerDependenciesMeta": {
+    "cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "ai-agent",
+    "orchestrator",
+    "mcp",
+    "deepseek-harness",
+    "dsh",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "antigravity",
+    "multi-agent"
+  ]
+}

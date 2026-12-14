@@ -1,0 +1,14 @@
+{
+  "_comment": "For standalone installation outside the repo, replace ${CLAUDE_PLUGIN_ROOT}/../../core/mcp-server.mjs with the absolute path or run `npx cross-orch-install claude`.",
+  "mcpServers": {
+    "cross-agent-orchestrator": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/../../core/mcp-server.mjs"
+      ],
+      "env": {
+        "CROSS_ORCH_HOST": "claude-code"
+      }
+    }
+  }
+}

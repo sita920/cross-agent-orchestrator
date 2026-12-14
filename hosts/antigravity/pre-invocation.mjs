@@ -1,0 +1,161 @@
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { loadConfig } from '../../core/config.mjs';
+import { formatPoolMarkdown, loadPool } from '../../core/pool.mjs';
+import { buildBrainProtocol } from '../../core/prompt-protocol.mjs';
+
+function readStdin() {
+  return new Promise((resolveStr) => {
+    let buf = '';
+    process.stdin.setEncoding('utf-8');
+    process.stdin.on('data', (chunk) => { buf += chunk; });
+    process.stdin.on('end', () => resolveStr(buf));
+    process.stdin.on('error', () => resolveStr(''));
+  });
+}
+
+function isWorkerTranscript(artifactDir) {
+  if (!artifactDir || typeof artifactDir !== 'string') return false;
+  const transcriptPath = join(artifactDir, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!existsSync(transcriptPath)) return false;
+  let fd = -1;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const buf = Buffer.allocUnsafe(8192);
+    const bytesRead = readSync(fd, buf, 0, 8192, 0);
+    const firstLine = buf.subarray(0, bytesRead).toString('utf-8').split('\n')[0] || '';
+    if (firstLine.includes('[CROSS-ORCH-WORKER]') || firstLine.includes('[HY-EXECUTOR]')) {
+      return true;
+    }
+    return (
+      /"type"\s*:\s*"SYSTEM_MESSAGE"/.test(firstLine) &&
+      /"source"\s*:\s*"SYSTEM"/.test(firstLine) &&
+      /sender=[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/i.test(firstLine)
+    );
+  } catch {
+    return false;
+  } finally {
+    if (fd !== -1) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function getStateFile(artifactDir) {
+  if (artifactDir && typeof artifactDir === 'string') {
+    return join(artifactDir, 'scratch', '.cross_orch_hook_state.json');
+  }
+  return join(process.cwd(), '.cross_orch_hook_state.json');
+}
+
+function readHookState(filePath) {
+  try {
+    if (existsSync(filePath)) {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return { enabled: false, sig: '' };
+}
+
+function writeHookState(filePath, data) {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, JSON.stringify(data), 'utf-8');
+  } catch {
+    // non-fatal
+  }
+}
+
+async function main() {
+  if (process.env.CROSS_ORCH_WORKER === '1') {
+    process.stdout.write('{}');
+    return;
+  }
+
+  const raw = (await readStdin()).trim();
+  if (!raw) {
+    process.stdout.write('{}');
+    return;
+  }
+
+  const input = JSON.parse(raw);
+  const conversationId = typeof input.conversationId === 'string' ? input.conversationId.trim() : '';
+  const artifactDir = typeof input.artifactDirectoryPath === 'string' ? input.artifactDirectoryPath : '';
+
+  if (isWorkerTranscript(artifactDir)) {
+    process.stdout.write('{}');
+    return;
+  }
+
+  const scopeKey = conversationId || process.cwd();
+  const cfg = loadConfig(scopeKey);
+  const stateFile = getStateFile(artifactDir);
+  const prev = readHookState(stateFile);
+
+  if (!cfg.enabled) {
+    if (prev.enabled) {
+      writeHookState(stateFile, { enabled: false, sig: '' });
+      process.stdout.write(
+        JSON.stringify({
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: '[CROSS-ORCH: OFF] Cross-Agent Orchestrator disabled for this scope.',
+              },
+            },
+          ],
+          terminationBehavior: '',
+        })
+      );
+      return;
+    }
+    process.stdout.write('{}');
+    return;
+  }
+
+  const pool = loadPool(scopeKey);
+  const poolMarkdown = formatPoolMarkdown(pool, cfg);
+  const sig = [
+    cfg.strictBrain,
+    cfg.defaultAgent,
+    cfg.defaultModel,
+    cfg.defaultPermission,
+    poolMarkdown,
+  ].join('|');
+
+  if (prev.enabled && prev.sig === sig) {
+    process.stdout.write('{}');
+    return;
+  }
+
+  const injectedText = buildBrainProtocol({
+    hostName: 'Antigravity',
+    config: cfg,
+    poolMarkdown,
+  });
+
+  writeHookState(stateFile, { enabled: true, sig });
+  process.stdout.write(
+    JSON.stringify({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: injectedText,
+          },
+        },
+      ],
+      terminationBehavior: '',
+    })
+  );
+}
+
+main().catch(() => {
+  process.stdout.write('{}');
+});

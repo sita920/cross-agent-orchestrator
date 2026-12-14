@@ -1,0 +1,11 @@
+{
+  "cross-agent-orchestrator": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node \"${PLUGIN_ROOT}/pre-invocation.mjs\"",
+        "timeout": 5
+      }
+    ]
+  }
+}
