@@ -41,7 +41,7 @@ export async function apply(ctx, pluginConfig = {}) {
 
   if (pluginConfig && typeof pluginConfig === 'object' && Object.keys(pluginConfig).length > 0) {
     const seedPatch = {};
-    for (const key of ['enabled', 'strictBrain', 'defaultAgent', 'defaultModel', 'defaultPermission']) {
+    for (const key of ['enabled', 'strictBrain', 'defaultAgent', 'defaultModel', 'defaultPermission', 'maxActiveWorkers']) {
       if (pluginConfig[key] !== undefined) seedPatch[key] = pluginConfig[key];
     }
     if (Object.keys(seedPatch).length > 0) {
@@ -194,6 +194,11 @@ export async function apply(ctx, pluginConfig = {}) {
           enum: ['read-only', 'workspace-write', 'danger-full-access'],
           description: 'Default sandbox/approval permission preset for dispatched workers.',
         },
+        maxActiveWorkers: {
+          type: 'number',
+          required: false,
+          description: 'Maximum concurrent READY workers in pool before cap fallback reuse triggers (2..10, default 4).',
+        },
         scopeKey: {
           type: 'string',
           required: false,
@@ -204,11 +209,11 @@ export async function apply(ctx, pluginConfig = {}) {
       async execute(args = {}) {
         const scope = resolveScope(args?.scopeKey);
         const patch = {};
-        for (const key of ['strictBrain', 'enabled', 'defaultAgent', 'defaultModel', 'defaultPermission']) {
+        for (const key of ['strictBrain', 'enabled', 'defaultAgent', 'defaultModel', 'defaultPermission', 'maxActiveWorkers']) {
           if (args[key] !== undefined) patch[key] = args[key];
         }
         const config = Object.keys(patch).length > 0 ? saveConfig(patch, scope) : loadConfig(scope);
-        const summary = `enabled=${config.enabled} strictBrain=${config.strictBrain} agent=${config.defaultAgent} model=${config.defaultModel || '(follow-default)'} perm=${config.defaultPermission}`;
+        const summary = `enabled=${config.enabled} strictBrain=${config.strictBrain} agent=${config.defaultAgent} model=${config.defaultModel || '(follow-default)'} perm=${config.defaultPermission} cap=${config.maxActiveWorkers}`;
         return { config, summary };
       },
     })
@@ -266,6 +271,16 @@ export async function apply(ctx, pluginConfig = {}) {
           required: false,
           description: 'Force a fresh session (used when rotating a PREPARE/ROTATE worker).',
         },
+        forceNew: {
+          type: 'boolean',
+          required: false,
+          description: 'Bypass pool cap reuse only for genuine parallel disjoint edits.',
+        },
+        targetFiles: {
+          type: 'array',
+          required: false,
+          description: 'Optional target file paths/basenames used for scope-based worker reuse.',
+        },
         timeoutSec: {
           type: 'number',
           required: false,
@@ -290,6 +305,8 @@ export async function apply(ctx, pluginConfig = {}) {
           permission: args.permission,
           sessionId: args.sessionId,
           fresh: Boolean(args.fresh),
+          forceNew: Boolean(args.forceNew),
+          targetFiles: Array.isArray(args.targetFiles) ? args.targetFiles : [],
           timeoutSec: args.timeoutSec,
           prompt: args.prompt,
         });

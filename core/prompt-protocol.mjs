@@ -14,9 +14,16 @@ export function buildBrainProtocol({
 
   const preparePct = Number(config.preparePct) || DEFAULT_CONFIG.preparePct;
   const rotatePct = Number(config.rotatePct) || DEFAULT_CONFIG.rotatePct;
+  const maxActive = Number(config.maxActiveWorkers) || DEFAULT_CONFIG.maxActiveWorkers;
   const strict = Boolean(config.strictBrain);
   const tools = 'orch_list_agents, orch_list_models, orch_pool, orch_config, orch_dispatch';
   const persistence = 'Host Brain is model-agnostic: the user may switch Brain models at any time; the external worker pool and READY sessions persist across switches.';
+  const selectionTree = [
+    `Worker Selection Tree (cap=${maxActive} active READY workers):`,
+    `1. Keep coarse subsystem roles (<= ${maxActive}); NEVER spawn disposable batch-*/hotfix-* or per-component workers.`,
+    `2. Before spawning, check [ORCH POOL]: reuse READY (<${preparePct}%) worker matching scope: -> coarse domain -> lowest-pct under [POOL CAP].`,
+    `3. Use forceNew=true only for genuine parallel disjoint edits; use fresh=true only to rotate >=${preparePct}% PREPARE/ROTATE workers.`,
+  ].join('\n');
 
   let protocol;
   if (!strict) {
@@ -25,7 +32,7 @@ export function buildBrainProtocol({
       persistence,
       `Tools: ${tools}.`,
       'Use orchestration on demand for heavy implementation, broad exploration, parallel independent work, multi-step testing, audit, or a useful cross-model check. Do not block casual chat or simple one-step answers.',
-      `Reuse a READY worker by stable module role before creating a new session; treat <${preparePct}% READY, >=${preparePct}% PREPARE, >=${rotatePct}% ROTATE. Pass fresh=true only when isolation is required.`,
+      selectionTree,
       'Host keeps final direction, user communication, and acceptance. Switch to strict Brain-hands separation with orch_config({ strictBrain: true }).',
     ].join('\n');
   } else {
@@ -35,7 +42,7 @@ export function buildBrainProtocol({
       `Tools: ${tools}.`,
       'Brain scope: plan, design, decompose, route, review, and communicate. Do not directly implement, run multi-step tests, or perform broad audits in the Brain window.',
       'Delegate implementation, investigation, testing, and audit through orch_dispatch with clear role, scope, acceptance criteria, and expected evidence.',
-      `Reuse READY sessions by stable module role. At <${preparePct}% READY reuse; at >=${preparePct}% PREPARE handoff; at >=${rotatePct}% ROTATE to a new session.`,
+      selectionTree,
       `Parallelize only independent work. Allow at most ${Number(config.maxReworkRounds) || 0} focused rework round(s) before escalating. Review returned evidence before accepting.`,
     ].join('\n');
   }

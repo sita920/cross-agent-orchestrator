@@ -8,6 +8,7 @@ import { loadConfig } from './config.mjs';
 import { getAgentCatalog } from './discovery.mjs';
 import {
   computeWorkerStatus,
+  extractScopeBasenames,
   findReusableWorker,
   loadPool,
   upsertWorker,
@@ -128,11 +129,12 @@ function compressBody(text) {
   return output;
 }
 
-function formatMicroReport({ adapter, role, sessionId, exitCode, model, status, logPath, bodyText, errorText }) {
+function formatMicroReport({ adapter, role, sessionId, exitCode, model, status, logPath, bodyText, errorText, reusedReason }) {
   const safeRole = oneLine(role, 34) || 'Worker';
+  const reuseTag = reusedReason ? ` reuse=${reusedReason}` : '';
   const header = oneLine(
-    `[EXT-WORKER] ${adapter} role=${safeRole} session=${oneLine(sessionId, 36) || 'none'} exit=${exitCode} model=${oneLine(model, 36) || 'default'} ctx=${status.pct}% (${formatK(status.contextTokens)}) ${status.status} turns=${status.turns}`,
-    300,
+    `[EXT-WORKER] ${adapter} role=${safeRole} session=${oneLine(sessionId, 36) || 'none'} exit=${exitCode} model=${oneLine(model, 36) || 'default'} ctx=${status.pct}% (${formatK(status.contextTokens)}) ${status.status} turns=${status.turns}${reuseTag}`,
+    320,
   );
   const footer = [];
   if (errorText) footer.push(`Error: ${oneLine(errorText, 150).replace(/```+/g, '')}`);
@@ -178,11 +180,24 @@ export async function dispatchExternalWorker(options = {}) {
     : resolveContextWindow(catalog, adapter, model, cfg);
   const poolOptions = { cwd };
   const pool = loadPool(scopeKey, poolOptions);
+  const explicitTargetFiles = Array.isArray(options.targetFiles) ? options.targetFiles : [];
+  const promptScopes = extractScopeBasenames(String(options.prompt ?? ''), explicitTargetFiles);
 
   let sessionId = safeText(options.sessionId);
+  let reusedReason = sessionId ? 'explicit_session' : 'new';
   if (!sessionId && !options.fresh) {
-    const reusable = findReusableWorker(pool, { role, adapter: adapterName, cwd, cfg });
-    sessionId = reusable?.sessionId || '';
+    const match = findReusableWorker(pool, {
+      role,
+      adapter: adapterName,
+      cwd,
+      targetFiles: promptScopes,
+      cfg,
+      forceNew: Boolean(options.forceNew),
+    });
+    if (match?.worker?.sessionId) {
+      sessionId = match.worker.sessionId;
+      reusedReason = match.reason || 'exact_role';
+    }
   }
 
   const logsDir = resolve(safeText(options.logDir) || join(homedir(), '.cross-agent-orchestrator', 'logs'));
@@ -265,6 +280,7 @@ export async function dispatchExternalWorker(options = {}) {
   const preliminaryStatus = computeWorkerStatus({ contextWindow, contextTokens }, cfg);
   const now = new Date().toISOString();
 
+  const ownedScopes = extractScopeBasenames(`${options.prompt ?? ''}\n${parsed.text || ''}`, promptScopes);
   let entry;
   try {
     entry = upsertWorker(scopeKey, {
@@ -276,6 +292,7 @@ export async function dispatchExternalWorker(options = {}) {
       actualModel: parsed.actualModel || previous?.actualModel || '',
       mode,
       cwd,
+      ownedScopes,
       contextWindow,
       contextTokens,
       turns,
@@ -292,6 +309,7 @@ export async function dispatchExternalWorker(options = {}) {
       role,
       requestedModel: model,
       actualModel: parsed.actualModel || '',
+      ownedScopes,
       contextWindow,
       contextTokens,
       turns,
@@ -316,6 +334,7 @@ export async function dispatchExternalWorker(options = {}) {
     logPath,
     bodyText: parsed.text,
     errorText: error,
+    reusedReason,
   });
 
   return {
@@ -325,6 +344,8 @@ export async function dispatchExternalWorker(options = {}) {
     adapter: adapterName,
     role,
     sessionId: effectiveSessionId,
+    reusedReason,
+    ownedScopes: entry.ownedScopes || ownedScopes,
     model: parsed.actualModel || model,
     contextTokens: status.contextTokens,
     contextWindow: status.contextWindow,

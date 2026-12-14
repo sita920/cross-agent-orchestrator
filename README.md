@@ -20,7 +20,8 @@ Install `cross-agent-orchestrator` into **DeepSeek Harness (`dsh`)**, **Claude C
 - **Flexible Dual Mode (`strictBrain`)**:
   - **Tool-Ready Default (`strictBrain: false`)**: Brain handles quick reads/edits directly and delegates heavy multi-file work, long test suites, or cross-model second opinions to external Hands.
   - **Strict Separation (`strictBrain: true`)**: Brain plans, audits, and verifies only; all implementation and multi-step exploration go to external workers. Toggle anytime via `orch_config`.
-- **Module-Pinned Session Reuse & Rotation**: Tracks each worker's context usage (`<75% READY` reuse via `sessionId`, `75–84% PREPARE`, `>=85% ROTATE` with `--fresh`).
+- **Module-Pinned Session Reuse & Rotation**: Tracks each worker's context usage (`<75% READY` reuse via `sessionId`, `75–84% PREPARE`, `>=85% ROTATE` with `fresh: true`).
+- **4-Tier Smart Worker Selection & `[POOL CAP]` Anti-Sprawl Guard**: Routes tasks through `exact_role` → `scope_match` (`ownedScopes`) / `domain_match` → `cap_fallback` (reusing the lowest-`pct` `READY` worker once `maxActiveWorkers` is reached, default `4`), preventing disposable `batch-*`/`hotfix-*` worker sprawl while keeping `forceNew: true` for genuine parallel disjoint edits.
 - **Anti-Recursion Guard (`CROSS_ORCH_WORKER=1`)**: Prevents a spawned external worker (including `dsh` spawning `dsh`) from recursively loading Brain orchestration tools or prompts.
 
 ---
@@ -134,8 +135,8 @@ node /path/to/cross-agent-orchestrator/bin/run-worker.mjs \
 | `orch_list_agents` | `forceRefresh?: boolean` | Probe installed external CLI adapters and model counts. |
 | `orch_list_models` | `agent?: string`, `forceRefresh?: boolean` | List discovered models & context windows (`""` = follow default). |
 | `orch_pool` | `scopeKey?: string` | Show active module-pinned worker sessions, turns, and status (`READY`/`PREPARE`/`ROTATE`). |
-| `orch_config` | `strictBrain?`, `enabled?`, `defaultAgent?`, `defaultModel?`, `defaultPermission?` | Read or update orchestrator behavior for the current workspace/scope. |
-| `orch_dispatch` | `role*`, `prompt*`, `cwd?`, `adapter?`, `model?`, `mode?`, `permission?`, `sessionId?`, `fresh?`, `timeoutSec?` | Run or resume an isolated external CLI worker. |
+| `orch_config` | `strictBrain?`, `enabled?`, `defaultAgent?`, `defaultModel?`, `defaultPermission?`, `maxActiveWorkers?` | Read or update orchestrator behavior for the current workspace/scope. |
+| `orch_dispatch` | `role*`, `prompt*`, `cwd?`, `adapter?`, `model?`, `mode?`, `permission?`, `sessionId?`, `fresh?`, `forceNew?`, `targetFiles?`, `timeoutSec?` | Run or resume an isolated external CLI worker. |
 
 ---
 
@@ -149,6 +150,7 @@ node /path/to/cross-agent-orchestrator/bin/run-worker.mjs \
 | `defaultModel` | `string` | `""` | Empty follows target agent's own default; or set e.g. `my-provider:my-model`. |
 | `defaultPermission` | `string` | `"workspace-write"` | `"read-only"`, `"workspace-write"`, or `"danger-full-access"`. |
 | `preparePct` / `rotatePct` | `number` | `75` / `85` | Context utilization thresholds for `PREPARE` and `ROTATE` signals. |
+| `maxActiveWorkers` | `number` | `4` | Active `READY` worker cap (`2–10`) before `[POOL CAP]` triggers lowest-`pct` reuse. |
 
 ---
 

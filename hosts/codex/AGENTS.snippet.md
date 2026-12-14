@@ -12,9 +12,8 @@ Add this snippet to your project's `AGENTS.md` (Codex CLI) or `GEMINI.md` (Gemin
 
 ## Orchestration Workflow
 1. **Discover Agents & Models**: Run `orch_list_agents` / `orch_list_models` when choosing an external CLI (`dsh`, `claude`, `codex`, `gemini`, or custom). Leave `model` empty to follow the target agent's current default model.
-2. **Reuse Module-Pinned Sessions**: Call `orch_pool` first. If a `READY` (`< 75%` context) worker owns the target module, pass its `sessionId` to `orch_dispatch` to preserve KV cache.
+2. **Mandatory 3-Step Worker Selection Tree**: Call `orch_pool` first (default cap `maxActiveWorkers = 4` active `READY` workers). Keep coarse subsystem roles (`DSH [api]`, `CLAUDE [frontend]`); never spawn disposable `batch-*`/`hotfix-*` workers. Reuse `READY` (`< 75%`) workers by `scope:` -> coarse domain -> lowest-pct under `[POOL CAP]`.
 3. **Dispatch & Rotate**:
-   - Use a stable module `role` (e.g. `DSH [api]`, `CLAUDE [frontend]`), clear `prompt`, and explicit `cwd`.
+   - Pass `forceNew: true` only for genuine parallel disjoint edits; pass `fresh: true` only when rotating `PREPARE` (`>= 75%`) / `ROTATE` (`>= 85%`).
    - Use `mode: "research"` for read-only exploration (enforces `read-only` permissions).
-   - Pass `fresh: true` only when rotating a `PREPARE` (`>= 75%`) or `ROTATE` (`>= 85%`) worker.
 4. **Verify**: Inspect diffs/test output directly and route localized fixes back to the same `sessionId`.

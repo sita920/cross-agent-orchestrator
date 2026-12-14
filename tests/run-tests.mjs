@@ -31,7 +31,7 @@ const {
   getAgentCatalog,
 } = await import('../core/discovery.mjs');
 const { getAdapter, listBuiltInAdapters } = await import('../core/adapters/index.mjs');
-const { findReusableWorker } = await import('../core/pool.mjs');
+const { extractDomainTokens, findReusableWorker, formatPoolMarkdown, getPoolTelemetry, upsertWorker } = await import('../core/pool.mjs');
 const { dispatchExternalWorker } = await import('../core/runner.mjs');
 const { apply: applyDshPlugin } = await import('../hosts/dsh/index.mjs');
 
@@ -128,6 +128,9 @@ try {
   assert.equal(defCfg.enabled, true);
   assert.equal(defCfg.defaultAgent, 'dsh');
   assert.equal(defCfg.defaultPermission, 'workspace-write');
+  assert.equal(defCfg.maxActiveWorkers, 4);
+  assert.equal(saveConfig({ maxActiveWorkers: 99 }, 'cap-clamp').maxActiveWorkers, 10);
+  assert.equal(saveConfig({ maxActiveWorkers: 1 }, 'cap-clamp').maxActiveWorkers, 2);
 
   const toggled = saveConfig({ strictBrain: true });
   assert.equal(toggled.strictBrain, true);
@@ -343,12 +346,159 @@ try {
   });
   assert.notEqual(run4.sessionId, run1.sessionId);
 
-  // Unit check on findReusableWorker cwd matching
+  // Unit check on 4-tier Smart Worker Selection, ownedScopes & [POOL CAP]
+  assert.deepEqual(extractDomainTokens('DSH [mood-hotfix-v2]'), ['mood']);
   const fakePool = {
-    workers: [{ sessionId: 's-a', role: 'R', adapter: 'dsh', cwd: cwdA, contextWindow: 200000, contextTokens: 1000, lastActiveAt: new Date().toISOString() }],
+    workers: [
+      {
+        id: 'w-mood',
+        sessionId: 's-mood',
+        role: 'DSH [mood]',
+        adapter: 'dsh',
+        cwd: cwdA,
+        ownedScopes: ['moodTracker.ts', 'moodView.tsx'],
+        contextWindow: 200000,
+        contextTokens: 40000, // 20%
+        lastActiveAt: '2026-12-14T10:00:00Z',
+      },
+      {
+        id: 'w-api',
+        sessionId: 's-api',
+        role: 'DSH [api]',
+        adapter: 'dsh',
+        cwd: cwdA,
+        ownedScopes: ['routes.mjs'],
+        contextWindow: 200000,
+        contextTokens: 20000, // 10% (lowest pct)
+        lastActiveAt: '2026-12-14T10:01:00Z',
+      },
+      {
+        id: 'w-ui',
+        sessionId: 's-ui',
+        role: 'DSH [ui]',
+        adapter: 'dsh',
+        cwd: cwdA,
+        ownedScopes: ['app.css'],
+        contextWindow: 200000,
+        contextTokens: 60000, // 30%
+        lastActiveAt: '2026-12-14T10:02:00Z',
+      },
+      {
+        id: 'w-db',
+        sessionId: 's-db',
+        role: 'DSH [db]',
+        adapter: 'dsh',
+        cwd: cwdA,
+        ownedScopes: ['schema.sql'],
+        contextWindow: 200000,
+        contextTokens: 80000, // 40%
+        lastActiveAt: '2026-12-14T10:03:00Z',
+      },
+    ],
   };
-  assert.equal(findReusableWorker(fakePool, { role: 'R', adapter: 'dsh', cwd: cwdA })?.sessionId, 's-a');
-  assert.equal(findReusableWorker(fakePool, { role: 'R', adapter: 'dsh', cwd: cwdB }), null);
+  const tier1 = findReusableWorker(fakePool, { role: 'DSH [mood]', adapter: 'dsh', cwd: cwdA });
+  assert.equal(tier1?.reason, 'exact_role');
+  assert.equal(tier1?.worker?.sessionId, 's-mood');
+
+  const tier2Scope = findReusableWorker(fakePool, {
+    role: 'DSH [unrelated]',
+    adapter: 'dsh',
+    cwd: cwdA,
+    targetFiles: ['src/moodTracker.ts'],
+  });
+  assert.equal(tier2Scope?.reason, 'scope_match');
+  assert.equal(tier2Scope?.worker?.sessionId, 's-mood');
+
+  const tier2Domain = findReusableWorker(fakePool, {
+    role: 'DSH [mood-hotfix]',
+    adapter: 'dsh',
+    cwd: cwdA,
+  });
+  assert.equal(tier2Domain?.reason, 'domain_match');
+  assert.equal(tier2Domain?.worker?.sessionId, 's-mood');
+
+  const tier3Cap = findReusableWorker(fakePool, {
+    role: 'DSH [billing]',
+    adapter: 'dsh',
+    cwd: cwdA,
+    cfg: { maxActiveWorkers: 4 },
+  });
+  assert.equal(tier3Cap?.reason, 'cap_fallback');
+  assert.equal(tier3Cap?.worker?.sessionId, 's-api', 'cap_fallback must pick lowest-pct READY worker');
+
+  const tier4ForceNew = findReusableWorker(fakePool, {
+    role: 'DSH [billing]',
+    adapter: 'dsh',
+    cwd: cwdA,
+    cfg: { maxActiveWorkers: 4 },
+    forceNew: true,
+  });
+  assert.equal(tier4ForceNew, null, 'forceNew=true must bypass cap_fallback');
+  assert.equal(findReusableWorker(fakePool, { role: 'DSH [mood]', adapter: 'dsh', cwd: cwdB }), null);
+
+  const md = formatPoolMarkdown(fakePool, { maxActiveWorkers: 4 });
+  assert.ok(md.includes('scope: moodTracker.ts, moodView.tsx'), 'formatPoolMarkdown must show scope:');
+  assert.ok(md.includes('[POOL CAP 4/4]') && md.includes('s-api'), 'formatPoolMarkdown must show [POOL CAP] recommendation');
+
+  // Runner end-to-end scope persistence + domain_match + cap_fallback + forceNew
+  const capScope = 'cap-e2e-scope';
+  saveConfig({ maxActiveWorkers: 2 }, capScope);
+  const cRun1 = await dispatchExternalWorker({
+    scopeKey: capScope,
+    adapter: 'dsh',
+    role: 'DSH [auth]',
+    cwd: cwdA,
+    targetFiles: ['authService.mjs'],
+    prompt: 'Update authService.mjs',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(cRun1.reusedReason, 'new');
+  assert.ok(cRun1.ownedScopes.includes('authService.mjs'));
+
+  const cRun2 = await dispatchExternalWorker({
+    scopeKey: capScope,
+    adapter: 'dsh',
+    role: 'DSH [auth-hotfix]',
+    cwd: cwdA,
+    prompt: 'Fix edge case',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(cRun2.reusedReason, 'domain_match');
+  assert.equal(cRun2.sessionId, cRun1.sessionId);
+
+  const cRun3 = await dispatchExternalWorker({
+    scopeKey: capScope,
+    adapter: 'dsh',
+    role: 'DSH [payments]',
+    cwd: cwdA,
+    forceNew: true,
+    prompt: 'Implement ledger.mjs',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(cRun3.reusedReason, 'new');
+  assert.notEqual(cRun3.sessionId, cRun1.sessionId);
+
+  // Now 2 READY workers exist (cap=2); unrelated role without forceNew hits cap_fallback
+  const cRun4 = await dispatchExternalWorker({
+    scopeKey: capScope,
+    adapter: 'dsh',
+    role: 'DSH [analytics]',
+    cwd: cwdA,
+    prompt: 'Add metrics',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(cRun4.reusedReason, 'cap_fallback');
+  assert.equal(getPoolTelemetry(capScope, loadConfig(capScope), { cwd: cwdA }).capReached, true);
+
+  // Wait: upsertWorker preserves ownedScopes across turns
+  upsertWorker(capScope, { adapter: 'dsh', sessionId: cRun1.sessionId, ownedScopes: ['jwt.mjs'] }, { cwd: cwdA });
+  const telAfter = getPoolTelemetry(capScope, loadConfig(capScope), { cwd: cwdA });
+  const authW = telAfter.workers.find((w) => w.sessionId === cRun1.sessionId);
+  assert.ok(authW.ownedScopes.includes('jwt.mjs') && authW.ownedScopes.includes('authService.mjs'));
 
   // (e) core/mcp-server.mjs stdio roundtrip
   await runMcpRoundtrip();

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { DEFAULT_CONFIG } from './config.mjs';
 
 function stateRoot() {
@@ -30,6 +30,55 @@ function safeInt(value, fallback = 0) {
   return Number.isFinite(number) ? Math.round(number) : fallback;
 }
 
+const STRIP_ROLE_TOKENS = new Set([
+  'hy', 'dsh', 'ext', 'claude', 'codex', 'gemini', 'worker', 'agent',
+  'batch', 'hotfix', 'fix', 'step', 'qa', 'polish', 'patch', 'tweak',
+]);
+
+function normalizeScopes(list = []) {
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    const base = basename(safeText(item));
+    if (!base) continue;
+    const key = base.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(base);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+/**
+ * Extract coarse subsystem/domain tokens from a worker role label, stripping
+ * harness prefixes and disposable modifier words like batch/hotfix/v1.
+ */
+export function extractDomainTokens(role = '') {
+  const seen = new Set();
+  for (const token of String(role || '').toLowerCase().split(/[^a-z0-9]+/)) {
+    if (!token || token.length < 2) continue;
+    if (STRIP_ROLE_TOKENS.has(token)) continue;
+    if (/^(v\d+|\d+)$/.test(token)) continue;
+    seen.add(token);
+  }
+  return [...seen];
+}
+
+/**
+ * Extract up to 3 unique file basenames from explicit targetFiles and text.
+ */
+export function extractScopeBasenames(text = '', explicitFiles = []) {
+  const combined = [...(Array.isArray(explicitFiles) ? explicitFiles : [])];
+  const fileRegex = /\b([a-zA-Z0-9._-]+\.(?:mjs|cjs|js|ts|tsx|jsx|json|yml|yaml|md|py|go|rs|css|html|sh|ps1|txt|sql))\b/g;
+  let match;
+  while ((match = fileRegex.exec(String(text || ''))) !== null) {
+    combined.push(match[1]);
+    if (combined.length >= 12) break;
+  }
+  return normalizeScopes(combined);
+}
+
 function sanitizeWorker(worker) {
   if (!worker || typeof worker !== 'object') return null;
   const sessionId = safeText(worker.sessionId);
@@ -44,6 +93,7 @@ function sanitizeWorker(worker) {
     actualModel: safeText(worker.actualModel),
     mode: safeText(worker.mode, 'exec') || 'exec',
     cwd: safeText(worker.cwd),
+    ownedScopes: normalizeScopes(worker.ownedScopes),
     contextWindow: Math.max(0, safeInt(worker.contextWindow)),
     contextTokens: Math.max(0, safeInt(worker.contextTokens)),
     turns: Math.max(1, safeInt(worker.turns, 1)),
@@ -138,27 +188,78 @@ function normalizeCwd(value) {
   return process.platform === 'win32' ? norm.toLowerCase() : norm;
 }
 
+function compareByLowestPctNewest(a, b) {
+  if (a.status.pct !== b.status.pct) return a.status.pct - b.status.pct;
+  return (Date.parse(b.worker.lastActiveAt || '') || 0) - (Date.parse(a.worker.lastActiveAt || '') || 0);
+}
+
 /**
- * Return the most recently active READY worker for a stable role, adapter, and matching cwd.
+ * 4-Tier Smart Worker Selection:
+ * Tier 1 exact_role -> Tier 2 scope_match / domain_match -> Tier 3 cap_fallback -> Tier 4 null.
  */
-export function findReusableWorker(pool = {}, { role = '', adapter = '', cwd = '', cfg = {} } = {}) {
+export function findReusableWorker(
+  pool = {},
+  { role = '', adapter = '', cwd = '', targetFiles = [], cfg = {}, forceNew = false } = {},
+) {
   const wantedRole = safeText(role);
   const wantedAdapter = safeText(adapter).toLowerCase();
   const wantedCwd = normalizeCwd(cwd);
+  const maxActiveWorkers = Math.max(2, safeInt(cfg.maxActiveWorkers, DEFAULT_CONFIG.maxActiveWorkers));
+
   const candidates = (Array.isArray(pool.workers) ? pool.workers : [])
-    .filter((worker) => {
+    .map((worker) => ({ worker, status: computeWorkerStatus(worker, cfg) }))
+    .filter(({ worker, status }) => {
       if (!worker?.sessionId) return false;
-      if (safeText(worker.role) !== wantedRole) return false;
       if (safeText(worker.adapter).toLowerCase() !== wantedAdapter) return false;
       if (wantedCwd && worker.cwd && normalizeCwd(worker.cwd) !== wantedCwd) return false;
-      return computeWorkerStatus(worker, cfg).status === 'READY';
-    })
-    .sort((a, b) => {
-      const ta = Date.parse(a.lastActiveAt || '') || 0;
-      const tb = Date.parse(b.lastActiveAt || '') || 0;
-      return tb - ta;
+      return status.status === 'READY';
     });
-  return candidates[0] || null;
+
+  if (candidates.length === 0) return null;
+
+  // Tier 1: exact role match
+  if (wantedRole) {
+    const exact = candidates
+      .filter(({ worker }) => safeText(worker.role).toLowerCase() === wantedRole.toLowerCase())
+      .sort(compareByLowestPctNewest);
+    if (exact.length > 0) return { worker: exact[0].worker, reason: 'exact_role' };
+  }
+
+  // Tier 2a: scope overlap on ownedScopes
+  const wantedScopes = new Set(normalizeScopes(targetFiles).map((s) => s.toLowerCase()));
+  if (wantedScopes.size > 0) {
+    const scopeMatches = candidates
+      .map((item) => {
+        const scopes = Array.isArray(item.worker.ownedScopes) ? item.worker.ownedScopes : [];
+        const overlap = scopes.filter((s) => wantedScopes.has(String(s).toLowerCase())).length;
+        return { ...item, overlap };
+      })
+      .filter((item) => item.overlap > 0)
+      .sort((a, b) => (b.overlap - a.overlap) || compareByLowestPctNewest(a, b));
+    if (scopeMatches.length > 0) return { worker: scopeMatches[0].worker, reason: 'scope_match' };
+  }
+
+  // Tier 2b: coarse domain token overlap
+  const wantedTokens = new Set(extractDomainTokens(wantedRole));
+  if (wantedTokens.size > 0) {
+    const domainMatches = candidates
+      .map((item) => {
+        const overlap = extractDomainTokens(item.worker.role).filter((t) => wantedTokens.has(t)).length;
+        return { ...item, overlap };
+      })
+      .filter((item) => item.overlap > 0)
+      .sort((a, b) => (b.overlap - a.overlap) || compareByLowestPctNewest(a, b));
+    if (domainMatches.length > 0) return { worker: domainMatches[0].worker, reason: 'domain_match' };
+  }
+
+  // Tier 3: anti-sprawl pool cap fallback
+  if (!forceNew && candidates.length >= maxActiveWorkers) {
+    const lowest = [...candidates].sort(compareByLowestPctNewest);
+    return { worker: lowest[0].worker, reason: 'cap_fallback' };
+  }
+
+  // Tier 4: spawn a new session
+  return null;
 }
 
 /**
@@ -178,12 +279,17 @@ export function upsertWorker(scopeKey, record = {}, options = {}) {
   let entry;
   if (index >= 0) {
     const previous = pool.workers[index];
+    const mergedScopes = normalizeScopes([
+      ...(Array.isArray(record.ownedScopes) ? record.ownedScopes : []),
+      ...(Array.isArray(previous.ownedScopes) ? previous.ownedScopes : []),
+    ]);
     entry = sanitizeWorker({
       ...previous,
       ...record,
       id: previous.id,
       sessionId: sessionId || previous.sessionId,
       adapter,
+      ownedScopes: mergedScopes,
       turns: record.turns ?? ((safeInt(previous.turns, 1) || 1) + 1),
       createdAt: previous.createdAt,
       lastActiveAt: now,
@@ -227,19 +333,30 @@ function oneLine(value, max = 48) {
 export function formatPoolMarkdown(pool = {}, cfg = {}) {
   const preparePct = safeInt(cfg.preparePct, DEFAULT_CONFIG.preparePct);
   const rotatePct = safeInt(cfg.rotatePct, DEFAULT_CONFIG.rotatePct);
-  const header = `[ORCH POOL] (<${preparePct}% READY, >=${preparePct}% PREPARE, >=${rotatePct}% ROTATE)`;
+  const maxActiveWorkers = Math.max(2, safeInt(cfg.maxActiveWorkers, DEFAULT_CONFIG.maxActiveWorkers));
+  const header = `[ORCH POOL] (<${preparePct}% READY, >=${preparePct}% PREPARE, >=${rotatePct}% ROTATE, cap=${maxActiveWorkers})`;
   const workers = Array.isArray(pool.workers) ? pool.workers : [];
   if (workers.length === 0) return `${header}\n- no persistent workers`;
-  const lines = [...workers]
+  const computedList = [...workers]
     .sort((a, b) => (Date.parse(a.lastActiveAt || '') || 0) - (Date.parse(b.lastActiveAt || '') || 0))
-    .map((worker) => {
-      const status = computeWorkerStatus(worker, cfg);
-      const session = oneLine(worker.sessionId || worker.id, 40) || 'none';
-      const role = oneLine(worker.role, 32) || 'Worker';
-      const adapter = oneLine(worker.adapter, 16) || 'cli';
-      const model = oneLine(worker.actualModel || worker.requestedModel, 36);
-      return `- ${session} | ${role} | ${adapter}${model ? `:${model}` : ''} | ${status.pct}% (${formatK(status.contextTokens)}) ${status.status} turns=${safeInt(worker.turns, 1)}`;
-    });
+    .map((worker) => ({ worker, status: computeWorkerStatus(worker, cfg) }));
+  const lines = computedList.map(({ worker, status }) => {
+    const session = oneLine(worker.sessionId || worker.id, 40) || 'none';
+    const role = oneLine(worker.role, 32) || 'Worker';
+    const adapter = oneLine(worker.adapter, 16) || 'cli';
+    const model = oneLine(worker.actualModel || worker.requestedModel, 36);
+    const scopes = normalizeScopes(worker.ownedScopes);
+    const scopeStr = scopes.length > 0 ? ` | scope: ${scopes.join(', ')}` : '';
+    return `- ${session} | ${role} | ${adapter}${model ? `:${model}` : ''} | ${status.pct}% (${formatK(status.contextTokens)}) ${status.status} turns=${safeInt(worker.turns, 1)}${scopeStr}`;
+  });
+  const ready = computedList.filter((item) => item.status.status === 'READY').sort(compareByLowestPctNewest);
+  if (ready.length >= maxActiveWorkers) {
+    const best = ready[0];
+    const sid = oneLine(best.worker.sessionId || best.worker.id, 40);
+    lines.push(
+      `[POOL CAP ${ready.length}/${maxActiveWorkers}] Reuse lowest-pct READY worker ${sid} (${oneLine(best.worker.role, 28)}, ${best.status.pct}%) unless rotating >=${preparePct}% or running genuine parallel disjoint edits with forceNew=true.`,
+    );
+  }
   return [header, ...lines].join('\n');
 }
 
@@ -248,6 +365,7 @@ export function formatPoolMarkdown(pool = {}, cfg = {}) {
  */
 export function getPoolTelemetry(scopeKey = '', cfg = {}, options = {}) {
   const pool = loadPool(scopeKey, options);
+  const maxActiveWorkers = Math.max(2, safeInt(cfg.maxActiveWorkers, DEFAULT_CONFIG.maxActiveWorkers));
   const workers = pool.workers.map((worker) => ({
     ...worker,
     ...computeWorkerStatus(worker, cfg),
@@ -259,6 +377,8 @@ export function getPoolTelemetry(scopeKey = '', cfg = {}, options = {}) {
     key: pool.key,
     path: getPoolPath(scopeKey, options),
     updatedAt: pool.updatedAt,
+    maxActiveWorkers,
+    capReached: counts.READY >= maxActiveWorkers,
     counts,
     workers,
     markdown: formatPoolMarkdown({ ...pool, workers }, cfg),

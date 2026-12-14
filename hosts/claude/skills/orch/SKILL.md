@@ -24,9 +24,11 @@ If your initial prompt contains `CROSS_ORCH_WORKER=1` or `[CROSS-ORCH-WORKER]`, 
 ## Workflow
 
 1. **Discover Capabilities**: Call `orch_list_agents` or `orch_list_models` when selecting a target CLI or model. Omit `model` (or pass `""`) to follow the target agent's own current default model.
-2. **Reuse Module-Pinned Sessions**: Call `orch_pool` before spawning. If a `READY` (`< 75%` context) worker exists for that module/domain, pass its `sessionId` to `orch_dispatch` to preserve its warm KV cache.
+2. **Mandatory 3-Step Worker Selection Tree**: Call `orch_pool` before spawning (default cap `maxActiveWorkers = 4` active `READY` workers):
+   - **Step 1 — Coarse Subsystem Roles**: Keep `<= 4` coarse subsystem roles (e.g. `DSH [api]`, `CODEX [tests]`). **Never** spawn disposable `batch-*`, `hotfix-*`, or per-component workers.
+   - **Step 2 — Reuse Before Spawning**: Reuse a `READY` (`< 75%`) worker matching `scope:` files -> coarse domain -> lowest-pct `READY` worker under `[POOL CAP]` (pass its `sessionId`).
+   - **Step 3 — Parallel / Rotation Flags**: Pass `forceNew: true` **only** for genuine parallel disjoint edits; pass `fresh: true` **only** when rotating a `PREPARE`/`ROTATE` worker (`>= 75%` / `>= 85%`).
 3. **Dispatch Hands**:
-   - Pass a stable `role` (e.g. `DSH [api]`, `CODEX [tests]`), self-contained `prompt`, and `cwd`.
+   - Pass a coarse subsystem `role`, optional `targetFiles`, self-contained `prompt`, and `cwd`.
    - Use `mode: "research"` for read-only exploration (automatically enforces `read-only` permissions).
-   - Pass `fresh: true` only when rotating a `PREPARE`/`ROTATE` worker (`>= 75%` / `>= 85%`) with a concise handoff summary.
 4. **Audit & Rework**: Verify diffs and test results directly. For localized fixes, send feedback back to the same `sessionId` (`orch_dispatch`); take over in Brain if a worker remains blocked.

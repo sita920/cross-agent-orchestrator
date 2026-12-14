@@ -8,7 +8,7 @@ import { getPoolTelemetry } from './pool.mjs';
 import { dispatchExternalWorker } from './runner.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.0.0' };
+const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.1.0' };
 
 const TOOLS = [
   {
@@ -57,6 +57,7 @@ const TOOLS = [
             defaultModel: { type: 'string' },
             defaultPermission: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
             contextWindow: { type: 'number' },
+            maxActiveWorkers: { type: 'number' },
             maxReworkRounds: { type: 'number' },
             planGate: { type: 'string' },
           },
@@ -81,6 +82,8 @@ const TOOLS = [
         permission: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
         sessionId: { type: 'string' },
         fresh: { type: 'boolean' },
+        forceNew: { type: 'boolean' },
+        targetFiles: { type: 'array', items: { type: 'string' } },
         timeoutSec: { type: 'number' },
         scopeKey: { type: 'string' },
       },
@@ -154,6 +157,8 @@ async function callTool(name, rawArgs) {
       permission: args.permission,
       sessionId: args.sessionId,
       fresh: args.fresh,
+      forceNew: args.forceNew,
+      targetFiles: args.targetFiles,
       timeoutSec: args.timeoutSec,
     });
     return textResult(result.report, result);

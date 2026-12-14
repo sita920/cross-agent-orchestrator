@@ -127,6 +127,7 @@ async function main() {
     cfg.defaultAgent,
     cfg.defaultModel,
     cfg.defaultPermission,
+    cfg.maxActiveWorkers,
     poolMarkdown,
   ].join('|');
 

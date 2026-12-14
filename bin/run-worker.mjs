@@ -19,8 +19,9 @@ Usage:
 Dispatch options:
   --adapter NAME  --cwd PATH  --mode exec|research  --model NAME
   --permission read-only|workspace-write|danger-full-access
-  --session-id ID  --fresh  --prompt-file PATH  --prompt-stdin
-  --timeout-sec N  --adapter-cmd PATH  --scope-key KEY  --json
+  --session-id ID  --fresh  --force-new  --files a.ts,b.ts
+  --prompt-file PATH  --prompt-stdin  --timeout-sec N  --adapter-cmd PATH
+  --scope-key KEY  --json
 
 Prompt may also be supplied by --prompt-file or --prompt-stdin.`;
 
@@ -42,6 +43,8 @@ function parseArgs(argv) {
     permission: '',
     sessionId: '',
     fresh: false,
+    forceNew: false,
+    targetFiles: [],
     prompt: '',
     promptFile: '',
     promptStdin: false,
@@ -72,6 +75,13 @@ function parseArgs(argv) {
       case '--permission': opts.permission = next(); break;
       case '--session-id': opts.sessionId = next(); break;
       case '--fresh': opts.fresh = true; break;
+      case '--force-new': opts.forceNew = true; break;
+      case '--files': {
+        for (const f of String(next()).split(',').map((s) => s.trim()).filter(Boolean)) {
+          opts.targetFiles.push(f);
+        }
+        break;
+      }
       case '--prompt': opts.prompt = next(); break;
       case '--prompt-file': opts.promptFile = next(); break;
       case '--prompt-stdin': opts.promptStdin = true; break;
@@ -187,6 +197,8 @@ async function main() {
     permission: opts.permission,
     sessionId: opts.sessionId,
     fresh: opts.fresh,
+    forceNew: opts.forceNew,
+    targetFiles: opts.targetFiles,
     timeoutSec: opts.timeoutSec || 300,
     prompt,
     adapterCmdOverride: opts.adapterCmd,

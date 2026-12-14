@@ -21,6 +21,7 @@
   - **Tool-Ready 默认模式（`strictBrain: false`）**：轻量点查/小改由 Brain 直接完成；大规模重构、长耗时跑测或跨模型二审交给外部 Hands。
   - **严格隔离模式（`strictBrain: true`）**：Brain 仅负责规划、审计与验收，实现与多步探索全权交由外部 Worker。可随时通过 `orch_config` 切换。
 - **按模块固定会话复用与轮换**：自动追踪每个 Worker 的上下文水位（`<75% READY` 传 `sessionId` 续用、`75–84% PREPARE`、`>=85% ROTATE` 传 `fresh: true` 轮换）。
+- **四级智能选人 & `[POOL CAP]` 防泛滥护栏**：按 `exact_role` → `scope_match`（`ownedScopes` 文件归属）/ `domain_match` → `cap_fallback`（达到 `maxActiveWorkers` 默认 `4` 上限时自动复用最低水位 `READY` Worker）逐级匹配，杜绝一次性 `batch-*`/`hotfix-*` 子代理泛滥，同时保留 `forceNew: true` 支持真正互不相交的并行修改。
 - **防递归安全护栏（`CROSS_ORCH_WORKER=1`）**：派发外部 Worker（包括 `dsh` 调用 `dsh`）时自动注入环境变量与标记，阻止子进程递归加载 Brain 编排工具或提示词。
 
 ---
@@ -134,8 +135,8 @@ node /path/to/cross-agent-orchestrator/bin/run-worker.mjs \
 | `orch_list_agents` | `forceRefresh?: boolean` | 探测本机已安装的外部 CLI 适配器与可用模型数量。 |
 | `orch_list_models` | `agent?: string`, `forceRefresh?: boolean` | 列出指定或全部外部 Agent 的模型与上下文窗口（留空即跟随默认）。 |
 | `orch_pool` | `scopeKey?: string` | 查看当前工作区按模块固定复用的 Worker 会话、轮次与水位状态。 |
-| `orch_config` | `strictBrain?`, `enabled?`, `defaultAgent?`, `defaultModel?`, `defaultPermission?` | 读取或修改当前工作区的编排策略与默认适配器/模型。 |
-| `orch_dispatch` | `role*`, `prompt*`, `cwd?`, `adapter?`, `model?`, `mode?`, `permission?`, `sessionId?`, `fresh?`, `timeoutSec?` | 派发或断点续聊外部 CLI Worker。 |
+| `orch_config` | `strictBrain?`, `enabled?`, `defaultAgent?`, `defaultModel?`, `defaultPermission?`, `maxActiveWorkers?` | 读取或修改当前工作区的编排策略与默认适配器/模型。 |
+| `orch_dispatch` | `role*`, `prompt*`, `cwd?`, `adapter?`, `model?`, `mode?`, `permission?`, `sessionId?`, `fresh?`, `forceNew?`, `targetFiles?`, `timeoutSec?` | 派发或断点续聊外部 CLI Worker。 |
 
 ---
 
@@ -149,6 +150,7 @@ node /path/to/cross-agent-orchestrator/bin/run-worker.mjs \
 | `defaultModel` | `string` | `""` | 留空自动跟随目标 Agent 默认模型；也可显式指定 `my-provider:my-model`。 |
 | `defaultPermission` | `string` | `"workspace-write"` | `"read-only"`、`"workspace-write"` 或 `"danger-full-access"`。 |
 | `preparePct` / `rotatePct` | `number` | `75` / `85` | 触发 `PREPARE` 与 `ROTATE` 轮换提醒的上下文占比阈值。 |
+| `maxActiveWorkers` | `number` | `4` | 触发 `[POOL CAP]` 最低水位复用保底前的活跃 `READY` Worker 上限（`2–10`）。 |
 
 ---
 
