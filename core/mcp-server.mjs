@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { delimiter, relative, resolve } from 'node:path';
 import { getConfigPath, loadConfig, saveConfig } from './config.mjs';
 import { getAgentCatalog } from './discovery.mjs';
 import { getPoolTelemetry, resolveScopeKey } from './pool.mjs';
 import { dispatchExternalWorker } from './runner.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.1.1' };
+const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.1.2' };
 const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16384;
 
@@ -104,6 +104,23 @@ function textResult(text, structuredContent) {
   return result;
 }
 
+function assertAllowedCwd(cwd) {
+  const rawRoots = String(process.env.CROSS_ORCH_ALLOWED_ROOTS || '').trim();
+  if (!rawRoots) return;
+  const roots = rawRoots.split(delimiter).map((s) => s.trim()).filter(Boolean).map((r) => resolve(r));
+  if (roots.length === 0) return;
+  const target = resolve(cwd);
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const normTarget = norm(target);
+  const ok = roots.some((root) => {
+    const rel = relative(norm(root), normTarget);
+    return rel === '' || (!rel.startsWith('..') && rel !== '..' && !/^[a-zA-Z]:/.test(rel) && !rel.startsWith('/') && !rel.startsWith('\\'));
+  });
+  if (!ok) {
+    throw new Error(`cwd "${target}" is outside CROSS_ORCH_ALLOWED_ROOTS`);
+  }
+}
+
 async function callTool(name, rawArgs) {
   const args = asObject(rawArgs);
   const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : process.cwd();
@@ -154,6 +171,7 @@ async function callTool(name, rawArgs) {
     const prompt = typeof args.prompt === 'string' ? args.prompt : '';
     if (!role) throw new Error('role is required');
     if (!prompt.trim()) throw new Error('prompt is required');
+    assertAllowedCwd(cwd);
     const result = await dispatchExternalWorker({
       scopeKey,
       role,

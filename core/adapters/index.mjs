@@ -17,12 +17,12 @@ export function listBuiltInAdapters() {
  */
 export function getAdapter(name, customAgents = {}) {
   const key = String(name || 'dsh').trim().toLowerCase();
+  if (BUILT_IN_ADAPTERS[key]) return BUILT_IN_ADAPTERS[key];
   const specs = customAgents && typeof customAgents === 'object' ? customAgents : {};
   const customSpec = specs[name] || specs[key];
   if (customSpec && typeof customSpec === 'object' && customSpec.command) {
     return createCustomAdapter(customSpec, key || 'custom');
   }
-  if (BUILT_IN_ADAPTERS[key]) return BUILT_IN_ADAPTERS[key];
   const available = [...new Set([...Object.keys(BUILT_IN_ADAPTERS), ...Object.keys(specs)])];
   throw new Error(`Unknown external adapter "${name}". Available: ${available.join(', ')}`);
 }

@@ -19,6 +19,21 @@ export const DEFAULT_CONFIG = Object.freeze({
 });
 
 const PERMISSIONS = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const PLAN_GATES = new Set(['tiered', 'strict', 'auto']);
+const RESERVED_ADAPTER_NAMES = new Set(['dsh', 'claude', 'codex', 'gemini']);
+const BLOCKED_CUSTOM_ENV_KEYS = new Set([
+  'CROSS_ORCH_WORKER',
+  'CROSS_ORCH_ALLOW_TEST_CMD',
+  'NEON_HY_ALLOW_TEST_CMD',
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'NODE_OPTIONS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+]);
 const MAX_SCOPES = 50;
 
 function isObject(value) {
@@ -40,7 +55,7 @@ function normalizeCustomAgents(value) {
   const clean = {};
   for (const [rawName, rawSpec] of Object.entries(value)) {
     const name = text(rawName);
-    if (!name || !isObject(rawSpec)) continue;
+    if (!name || RESERVED_ADAPTER_NAMES.has(name.toLowerCase()) || !isObject(rawSpec)) continue;
     const command = text(rawSpec.command);
     if (!command) continue;
     const spec = { command };
@@ -62,6 +77,16 @@ function normalizeCustomAgents(value) {
         const values = rawSpec[key].filter((item) => typeof item === 'string');
         if (values.length > 0) spec[key] = values;
       }
+    }
+    if (isObject(rawSpec.env)) {
+      const cleanEnv = {};
+      for (const [envKey, envVal] of Object.entries(rawSpec.env)) {
+        const k = text(envKey);
+        if (!k || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k)) continue;
+        if (BLOCKED_CUSTOM_ENV_KEYS.has(k.toUpperCase())) continue;
+        if (typeof envVal === 'string') cleanEnv[k] = envVal;
+      }
+      if (Object.keys(cleanEnv).length > 0) spec.env = cleanEnv;
     }
     clean[name] = spec;
   }
@@ -90,7 +115,7 @@ export function normalizeConfig(raw) {
     rotatePct,
     maxActiveWorkers: integer(input.maxActiveWorkers, DEFAULT_CONFIG.maxActiveWorkers, 2, 10),
     maxReworkRounds: integer(input.maxReworkRounds, DEFAULT_CONFIG.maxReworkRounds, 0, 10),
-    planGate: text(input.planGate, DEFAULT_CONFIG.planGate) || DEFAULT_CONFIG.planGate,
+    planGate: PLAN_GATES.has(text(input.planGate)) ? text(input.planGate) : DEFAULT_CONFIG.planGate,
     customAgents: normalizeCustomAgents(input.customAgents),
   };
 }

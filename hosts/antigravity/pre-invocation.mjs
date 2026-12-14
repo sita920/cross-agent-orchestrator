@@ -1,8 +1,16 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { loadConfig } from '../../core/config.mjs';
-import { computeWorkerStatus, formatPoolMarkdown, loadPool, resolveScopeKey } from '../../core/pool.mjs';
-import { buildBrainProtocol } from '../../core/prompt-protocol.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const CORE_DIR = existsSync(join(__dirname, 'core', 'config.mjs'))
+  ? join(__dirname, 'core')
+  : join(__dirname, '..', '..', 'core');
+const importCore = (file) => import(pathToFileURL(join(CORE_DIR, file)).href);
+
+const { loadConfig } = await importCore('config.mjs');
+const { computeWorkerStatus, formatPoolMarkdown, loadPool, resolveScopeKey } = await importCore('pool.mjs');
+const { buildBrainProtocol } = await importCore('prompt-protocol.mjs');
 
 function readStdin() {
   return new Promise((resolveStr) => {

@@ -299,7 +299,7 @@ export async function apply(ctx, pluginConfig = {}) {
           scopeKey: scope,
           adapter: args.adapter,
           role: args.role,
-          cwd: args.cwd || scope,
+          cwd: args.cwd || process.cwd(),
           mode: args.mode || 'exec',
           model: args.model,
           permission: args.permission,

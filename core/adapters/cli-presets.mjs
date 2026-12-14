@@ -258,7 +258,11 @@ export const geminiAdapter = {
     const args = ['-p', '', '--output-format', 'stream-json'];
     if (safeSession) args.push('--resume', safeSession);
     if (safeModel) args.push('-m', safeModel);
-    if (mode !== 'research' && permission !== 'read-only') args.push('--approval-mode', 'yolo');
+    if (mode !== 'research' && permission === 'danger-full-access') {
+      args.push('--approval-mode', 'yolo');
+    } else if (mode !== 'research' && permission !== 'read-only') {
+      args.push('--approval-mode', 'auto_edit');
+    }
     return {
       args,
       env: { ...process.env },

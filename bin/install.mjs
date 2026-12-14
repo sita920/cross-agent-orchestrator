@@ -138,17 +138,48 @@ function installAntigravity(dryRun, uninstall) {
   const sourceHost = join(ROOT, 'hosts', 'antigravity');
   const sourceCore = join(ROOT, 'core');
   if (dryRun) {
-    process.stdout.write(`[dry-run] copy ${sourceCore} -> ${join(dest, 'core')}\n`);
-    process.stdout.write(`[dry-run] copy ${sourceHost} -> ${join(dest, 'hosts', 'antigravity')}\n`);
+    process.stdout.write([
+      `[dry-run] copy ${sourceHost} -> ${dest}`,
+      `[dry-run] copy ${sourceCore} -> ${join(dest, 'core')}`,
+      `[dry-run] update ${join(dest, 'mcp_config.json')} -> \${PLUGIN_ROOT}/core/mcp-server.mjs`,
+      '',
+    ].join('\n'));
     return 0;
   }
   if (!existsSync(sourceCore)) throw new Error(`Missing source directory: ${sourceCore}`);
+  if (!existsSync(sourceHost)) throw new Error(`Missing source directory: ${sourceHost}`);
   mkdirSync(dest, { recursive: true });
+  cpSync(sourceHost, dest, { recursive: true, force: true });
   cpSync(sourceCore, join(dest, 'core'), { recursive: true, force: true });
-  if (existsSync(sourceHost)) {
-    cpSync(sourceHost, join(dest, 'hosts', 'antigravity'), { recursive: true, force: true });
+
+  const mcpConfigPath = join(dest, 'mcp_config.json');
+  const bundledMcp = {
+    mcpServers: {
+      [PLUGIN_NAME]: {
+        command: 'node',
+        args: ['${PLUGIN_ROOT}/core/mcp-server.mjs'],
+        env: { CROSS_ORCH_HOST: 'antigravity' },
+      },
+    },
+  };
+  if (existsSync(mcpConfigPath)) {
+    try {
+      const existing = JSON.parse(readFileSync(mcpConfigPath, 'utf8'));
+      if (existing?.mcpServers?.[PLUGIN_NAME]?.args) {
+        existing.mcpServers[PLUGIN_NAME].args = ['${PLUGIN_ROOT}/core/mcp-server.mjs'];
+        delete existing._comment;
+        writeFileSync(mcpConfigPath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+      } else {
+        writeFileSync(mcpConfigPath, `${JSON.stringify(bundledMcp, null, 2)}\n`, 'utf8');
+      }
+    } catch {
+      writeFileSync(mcpConfigPath, `${JSON.stringify(bundledMcp, null, 2)}\n`, 'utf8');
+    }
+  } else {
+    writeFileSync(mcpConfigPath, `${JSON.stringify(bundledMcp, null, 2)}\n`, 'utf8');
   }
-  process.stdout.write(`Installed ${PLUGIN_NAME} into ${dest}\n`);
+
+  process.stdout.write(`Installed ${PLUGIN_NAME} into ${dest} (bundled core/mcp-server.mjs)\n`);
   return 0;
 }
 

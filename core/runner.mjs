@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { resolveWindowsCmdShim } from './adapters/cli-presets.mjs';
@@ -18,6 +18,38 @@ import {
 
 const MAX_REPORT_LINES = 15;
 const MAX_REPORT_CHARS = 800;
+const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES = 1 * 1024 * 1024;
+const STALE_PATCH_MAX_AGE_MS = 15 * 60 * 1000;
+
+export function redactSecrets(text) {
+  return String(text || '')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]')
+    .replace(/\b(sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,})\b/g, '[REDACTED_KEY]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{16,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b(AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_KEY]')
+    .replace(/(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|password|secret)["']?\s*[:=]\s*["']?)([^\s"'`,;}\]]{6,})/gi, '$1[REDACTED]');
+}
+
+function cleanupStalePatchFiles(dir) {
+  try {
+    const now = Date.now();
+    for (const name of readdirSync(dir)) {
+      if (!/^dsh-patch-.*\.yml$/i.test(name)) continue;
+      const fullPath = join(dir, name);
+      try {
+        const st = statSync(fullPath);
+        if (st.isFile() && now - st.mtimeMs > STALE_PATCH_MAX_AGE_MS) {
+          rmSync(fullPath, { force: true });
+        }
+      } catch {
+        // ignore single file cleanup errors
+      }
+    }
+  } catch {
+    // ignore dir scan errors
+  }
+}
 
 function safeText(value, fallback = '') {
   return typeof value === 'string' ? value.trim() : fallback;
@@ -56,6 +88,9 @@ function resolveContextWindow(catalog, adapter, model, cfg) {
 function resolveCommand(adapter, override) {
   const raw = safeText(override);
   if (!raw) return adapter.resolveExecutable();
+  if (process.env.CROSS_ORCH_ALLOW_TEST_CMD !== '1') {
+    throw new Error('adapterCmdOverride requires CROSS_ORCH_ALLOW_TEST_CMD=1');
+  }
   if (/\.(m?js|cjs)$/i.test(raw)) return { command: process.execPath, baseArgs: [raw] };
   return resolveWindowsCmdShim(raw);
 }
@@ -64,6 +99,10 @@ function runProcess({ command, args, cwd, env, stdinText, timeoutSec }) {
   return new Promise((resolveRun) => {
     let stdout = '';
     let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let settled = false;
     let timedOut = false;
     let killTimer = null;
@@ -71,6 +110,7 @@ function runProcess({ command, args, cwd, env, stdinText, timeoutSec }) {
     const child = spawn(command, args, {
       cwd,
       env,
+      shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -113,8 +153,34 @@ function runProcess({ command, args, cwd, env, stdinText, timeoutSec }) {
       }, 3000);
     }, Math.max(1, Number(timeoutSec) || 300) * 1000);
 
-    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.stdout.on('data', (chunk) => {
+      if (stdoutTruncated) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      if (stdoutBytes + buf.length > MAX_STDOUT_BYTES) {
+        const remain = Math.max(0, MAX_STDOUT_BYTES - stdoutBytes);
+        if (remain > 0) stdout += buf.subarray(0, remain).toString('utf8');
+        stdout += '\n[STDOUT TRUNCATED]';
+        stdoutBytes = MAX_STDOUT_BYTES;
+        stdoutTruncated = true;
+        return;
+      }
+      stdoutBytes += buf.length;
+      stdout += buf.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderrTruncated) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      if (stderrBytes + buf.length > MAX_STDERR_BYTES) {
+        const remain = Math.max(0, MAX_STDERR_BYTES - stderrBytes);
+        if (remain > 0) stderr += buf.subarray(0, remain).toString('utf8');
+        stderr += '\n[STDERR TRUNCATED]';
+        stderrBytes = MAX_STDERR_BYTES;
+        stderrTruncated = true;
+        return;
+      }
+      stderrBytes += buf.length;
+      stderr += buf.toString('utf8');
+    });
     child.on('error', (error) => finish(1, error.message));
     child.on('close', (code) => finish(code));
     child.stdin.on('error', () => {});
@@ -218,6 +284,7 @@ export async function dispatchExternalWorker(options = {}) {
 
   const logsDir = resolve(safeText(options.logDir) || join(homedir(), '.cross-agent-orchestrator', 'logs'));
   mkdirSync(logsDir, { recursive: true });
+  cleanupStalePatchFiles(logsDir);
 
   const { command, baseArgs } = resolveCommand(adapter, options.adapterCmdOverride);
   const invocation = adapter.buildInvocation({
@@ -289,7 +356,7 @@ export async function dispatchExternalWorker(options = {}) {
     runResult.stderr,
   ].join('\n');
   try {
-    writeFileSync(logPath, logText, 'utf8');
+    writeFileSync(logPath, redactSecrets(logText), 'utf8');
   } catch {
     // The structured result still carries process output even if logging fails.
   }

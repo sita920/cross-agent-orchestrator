@@ -126,8 +126,9 @@ function normalizeScopes(list = []) {
  */
 export function extractDomainTokens(role = '') {
   const seen = new Set();
-  for (const token of String(role || '').toLowerCase().split(/[^a-z0-9]+/)) {
-    if (!token || token.length < 2) continue;
+  for (const token of String(role || '').toLowerCase().split(/[^a-z0-9\u4e00-\u9fa5]+/)) {
+    if (!token) continue;
+    if (token.length < 2 && !/[\u4e00-\u9fa5]/.test(token)) continue;
     if (STRIP_ROLE_TOKENS.has(token)) continue;
     if (/^(v\d+|\d+)$/.test(token)) continue;
     seen.add(token);

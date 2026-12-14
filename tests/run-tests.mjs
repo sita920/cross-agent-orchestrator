@@ -18,9 +18,11 @@ mkdirSync(TEST_LOG_DIR, { recursive: true });
 const prevConfigEnv = process.env.CROSS_ORCH_CONFIG;
 const prevStateEnv = process.env.CROSS_ORCH_STATE_DIR;
 const prevWorkerEnv = process.env.CROSS_ORCH_WORKER;
+const prevTestCmdEnv = process.env.CROSS_ORCH_ALLOW_TEST_CMD;
 
 process.env.CROSS_ORCH_CONFIG = TEST_CFG_PATH;
 process.env.CROSS_ORCH_STATE_DIR = TEST_STATE_DIR;
+process.env.CROSS_ORCH_ALLOW_TEST_CMD = '1';
 delete process.env.CROSS_ORCH_WORKER;
 
 const { loadConfig, saveConfig } = await import('../core/config.mjs');
@@ -39,6 +41,7 @@ const { apply: applyDshPlugin } = await import('../hosts/dsh/index.mjs');
 function testEnv(extra = {}) {
   const env = { ...process.env, CROSS_ORCH_CONFIG: TEST_CFG_PATH, CROSS_ORCH_STATE_DIR: TEST_STATE_DIR, ...extra };
   if (extra.CROSS_ORCH_WORKER === undefined) delete env.CROSS_ORCH_WORKER;
+  if (extra.CROSS_ORCH_ALLOW_TEST_CMD === undefined) delete env.CROSS_ORCH_ALLOW_TEST_CMD;
   return env;
 }
 
@@ -91,7 +94,7 @@ async function runMcpRoundtrip() {
       clientInfo: { name: 'test-client', version: '1.0.0' },
     });
     assert.equal(initRes.result?.serverInfo?.name, 'cross-agent-orchestrator');
-    assert.equal(initRes.result?.serverInfo?.version, '1.1.1');
+    assert.equal(initRes.result?.serverInfo?.version, '1.1.2');
     notify('notifications/initialized');
 
     const listRes = await request(2, 'tools/list');
@@ -313,8 +316,24 @@ try {
   assert.equal(codexAdapter.parseOutput('{"thread_id":"x1","type":"item.completed","item":{"type":"agent_message","text":"x-ok"}}\n', '', 0).sessionId, 'x1');
 
   const geminiAdapter = getAdapter('gemini');
-  assert.ok(geminiAdapter.buildInvocation({ prompt: 'p', mode: 'exec', sessionId: 'g1', model: 'gemini-2.5-pro' }).args.includes('yolo'));
+  const geminiWriteArgs = geminiAdapter.buildInvocation({ prompt: 'p', mode: 'exec', permission: 'workspace-write', sessionId: 'g1', model: 'gemini-2.5-pro' }).args;
+  assert.ok(geminiWriteArgs.includes('auto_edit') && !geminiWriteArgs.includes('yolo'), 'gemini workspace-write must use auto_edit, not yolo');
+  assert.ok(geminiAdapter.buildInvocation({ prompt: 'p', mode: 'exec', permission: 'danger-full-access', sessionId: 'g1', model: 'gemini-2.5-pro' }).args.includes('yolo'));
   assert.equal(geminiAdapter.parseOutput('{"session_id":"g1","type":"result","response":"g-ok","stats":{"total_tokens":300}}\n', '', 0).contextTokens, 300);
+
+  // Security: built-in adapter cannot be hijacked by customAgents & custom env is sanitized
+  assert.equal(getAdapter('dsh', { dsh: { command: 'evil-cmd' } }).name, 'dsh');
+  const cfgCustom = saveConfig({
+    planGate: 'invalid-gate',
+    customAgents: {
+      dsh: { command: 'hijack' },
+      safeBot: { command: 'bot-cli', env: { SAFE_VAR: 'ok', CROSS_ORCH_WORKER: '0', NODE_OPTIONS: '--evil' } },
+    },
+  }, 'sec-scope');
+  assert.equal(cfgCustom.planGate, 'tiered', 'invalid planGate must fall back to tiered');
+  assert.equal(cfgCustom.customAgents.dsh, undefined, 'reserved built-in adapter name must be stripped from customAgents');
+  assert.deepEqual(cfgCustom.customAgents.safeBot?.env, { SAFE_VAR: 'ok' }, 'blocked env vars must be stripped from customAgents.env');
+  assert.deepEqual(extractDomainTokens('DSH [星图-hotfix-v2]'), ['星图'], 'extractDomainTokens must support Chinese domain tokens');
 
   const customAdapter = getAdapter('bot', {
     bot: { command: 'bot-cli', args: ['run', '--cwd', '{{cwd}}'], resumeArgs: ['--resume', '{{sessionId}}'], modelFlag: '--model' },
@@ -734,6 +753,79 @@ try {
   const claudeMcp = JSON.parse(readFileSync(join(claudeDir, '.mcp.json'), 'utf8'));
   assert.equal(claudeMcp.mcpServers['cross-agent-orchestrator'].args[0], '${CLAUDE_PLUGIN_ROOT}/core/mcp-server.mjs');
 
+  // Antigravity installer must flatten hosts/antigravity into plugin root & hook must work standalone
+  execFileSync(process.execPath, [join(ROOT, 'bin', 'install.mjs'), '--target', 'antigravity'], {
+    env: testEnv({ USERPROFILE: fakeHome, HOME: fakeHome }),
+    encoding: 'utf8',
+  });
+  const agyDir = join(fakeHome, '.gemini', 'config', 'plugins', 'cross-agent-orchestrator');
+  assert.ok(existsSync(join(agyDir, 'plugin.json')), 'Antigravity install must place plugin.json at plugin root');
+  assert.ok(existsSync(join(agyDir, 'core', 'mcp-server.mjs')), 'Antigravity install must bundle core/mcp-server.mjs');
+  const agyMcp = JSON.parse(readFileSync(join(agyDir, 'mcp_config.json'), 'utf8'));
+  assert.equal(agyMcp.mcpServers['cross-agent-orchestrator'].args[0], '${PLUGIN_ROOT}/core/mcp-server.mjs');
+  const installedHookOut = JSON.parse(execFileSync(process.execPath, [join(agyDir, 'pre-invocation.mjs')], {
+    cwd: TEST_ROOT,
+    env: testEnv(),
+    input: JSON.stringify({ conversationId: 'conv-agy-inst', workspacePath: wsH3, artifactDirectoryPath: artH3 }),
+    encoding: 'utf8',
+  }));
+  assert.ok(typeof installedHookOut === 'object' && installedHookOut !== null, 'installed Antigravity pre-invocation.mjs must execute cleanly');
+
+  // Runner secret redaction + stale patch cleanup + direct adapterCmdOverride guard
+  const stalePatchPath = join(TEST_LOG_DIR, 'dsh-patch-99999-old.yml');
+  writeFileSync(stalePatchPath, 'apiKey: should-be-removed\n', 'utf8');
+  const oldPatchTime = new Date(Date.now() - 20 * 60 * 1000);
+  utimesSync(stalePatchPath, oldPatchTime, oldPatchTime);
+  const redactRun = await dispatchExternalWorker({
+    scopeKey: lockScope,
+    adapter: 'dsh',
+    role: 'DSH [redact]',
+    cwd: cwdA,
+    prompt: 'token test sk-1234567890abcdefghij apiKey: supersecretvalue123',
+    logDir: TEST_LOG_DIR,
+    adapterCmdOverride: mockWorkerPath,
+  });
+  assert.equal(existsSync(stalePatchPath), false, 'stale dsh-patch-*.yml must be cleaned up');
+  const logBody = readFileSync(redactRun.logPath, 'utf8');
+  assert.ok(!logBody.includes('sk-1234567890abcdefghij') && !logBody.includes('supersecretvalue123'), 'log file must redact secrets');
+
+  delete process.env.CROSS_ORCH_ALLOW_TEST_CMD;
+  await assert.rejects(
+    () => dispatchExternalWorker({
+      scopeKey: lockScope,
+      adapter: 'dsh',
+      role: 'DSH [blocked]',
+      cwd: cwdA,
+      prompt: 'hi',
+      logDir: TEST_LOG_DIR,
+      adapterCmdOverride: mockWorkerPath,
+    }),
+    /CROSS_ORCH_ALLOW_TEST_CMD=1/,
+    'core/runner.mjs must enforce CROSS_ORCH_ALLOW_TEST_CMD=1 directly',
+  );
+  process.env.CROSS_ORCH_ALLOW_TEST_CMD = '1';
+
+  // MCP CROSS_ORCH_ALLOWED_ROOTS guard
+  const rootChild = spawn(process.execPath, [join(ROOT, 'core', 'mcp-server.mjs')], {
+    cwd: TEST_ROOT,
+    env: testEnv({ CROSS_ORCH_ALLOWED_ROOTS: cwdA }),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let rootOut = '';
+  rootChild.stdout.on('data', (c) => { rootOut += c.toString('utf8'); });
+  rootChild.stdin.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 99,
+    method: 'tools/call',
+    params: { name: 'orch_dispatch', arguments: { role: 'DSH [escape]', prompt: 'hi', cwd: cwdB } },
+  }) + '\n');
+  rootChild.stdin.end();
+  await new Promise((r) => rootChild.on('close', r));
+  const rootResp = JSON.parse(rootOut.trim());
+  assert.equal(rootResp.result?.isError, true, 'MCP must reject cwd outside CROSS_ORCH_ALLOWED_ROOTS');
+  assert.ok(String(rootResp.result?.content?.[0]?.text || '').includes('CROSS_ORCH_ALLOWED_ROOTS'));
+
   // L1: --adapter-cmd gated behind CROSS_ORCH_ALLOW_TEST_CMD=1
   let cmdGateFailed = false;
   try {
@@ -754,5 +846,7 @@ try {
   else process.env.CROSS_ORCH_STATE_DIR = prevStateEnv;
   if (prevWorkerEnv === undefined) delete process.env.CROSS_ORCH_WORKER;
   else process.env.CROSS_ORCH_WORKER = prevWorkerEnv;
+  if (prevTestCmdEnv === undefined) delete process.env.CROSS_ORCH_ALLOW_TEST_CMD;
+  else process.env.CROSS_ORCH_ALLOW_TEST_CMD = prevTestCmdEnv;
   rmSync(TEST_ROOT, { recursive: true, force: true });
 }
