@@ -7,7 +7,7 @@ import { getPoolTelemetry, resolveScopeKey } from './pool.mjs';
 import { dispatchExternalWorker } from './runner.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.1.2' };
+const SERVER_INFO = { name: 'cross-agent-orchestrator', version: '1.1.3' };
 const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16384;
 

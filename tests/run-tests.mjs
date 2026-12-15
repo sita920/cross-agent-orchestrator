@@ -94,7 +94,7 @@ async function runMcpRoundtrip() {
       clientInfo: { name: 'test-client', version: '1.0.0' },
     });
     assert.equal(initRes.result?.serverInfo?.name, 'cross-agent-orchestrator');
-    assert.equal(initRes.result?.serverInfo?.version, '1.1.2');
+    assert.equal(initRes.result?.serverInfo?.version, '1.1.3');
     notify('notifications/initialized');
 
     const listRes = await request(2, 'tools/list');
@@ -531,6 +531,9 @@ try {
   const md = formatPoolMarkdown(fakePool, { maxActiveWorkers: 4 });
   assert.ok(md.includes('scope: moodTracker.ts, moodView.tsx'), 'formatPoolMarkdown must show scope:');
   assert.ok(md.includes('[POOL CAP 4/4]') && md.includes('s-api'), 'formatPoolMarkdown must show [POOL CAP] recommendation');
+  assert.ok(md.includes('NEVER means skipping delegation to execute directly in Brain'), '[POOL CAP] must forbid Brain-side execution fallback');
+  assert.ok(md.includes('different project cwd'), '[POOL CAP] must allow a new worker for a different project cwd');
+  assert.ok(md.includes('genuine parallel disjoint work'), '[POOL CAP] must allow genuine parallel disjoint work');
 
   // Runner end-to-end scope persistence + domain_match + cap_fallback + forceNew
   const capScope = 'cap-e2e-scope';
@@ -677,6 +680,50 @@ try {
     encoding: 'utf8',
   }));
   assert.deepEqual(hookOut2, {}, 'H3: stable poolSig must not re-inject on routine READY turns');
+
+  // v1.1.3: compaction checkpoint resync
+  const wsComp = join(TEST_ROOT, 'ws-comp');
+  const artComp = join(TEST_ROOT, 'art-comp');
+  const transcriptComp = join(artComp, '.system_generated', 'logs', 'transcript.jsonl');
+  mkdirSync(dirname(transcriptComp), { recursive: true });
+  const compScope = resolveScopeKey({ cwd: wsComp });
+  saveConfig({ enabled: true, strictBrain: false }, compScope);
+  const runCompHook = () => JSON.parse(execFileSync(process.execPath, [hookPath], {
+    cwd: TEST_ROOT,
+    env: testEnv(),
+    input: JSON.stringify({
+      conversationId: 'conv-compaction-test',
+      workspacePath: wsComp,
+      artifactDirectoryPath: artComp,
+    }),
+    encoding: 'utf8',
+  }));
+  const compMsg = (out) => out.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  const compStatePath = join(artComp, 'scratch', '.cross_orch_hook_state.json');
+
+  const compInitial = runCompHook();
+  assert.ok(compMsg(compInitial).includes('Tool-Ready Mode'), 'compaction test: initial full rules inject');
+  assert.ok(!compMsg(compInitial).includes('[CROSS-ORCH: COMPACT RESYNC]'));
+
+  writeFileSync(transcriptComp, `${JSON.stringify({ type: 'CHECKPOINT', step: 1 })}\n`, 'utf8');
+  const compFirst = runCompHook();
+  const compFirstMsg = compMsg(compFirst);
+  assert.ok(compFirstMsg.includes('[CROSS-ORCH: COMPACT RESYNC]'), 'first CHECKPOINT must re-inject with resync header');
+  assert.ok(compFirstMsg.includes('Tool-Ready Mode') && compFirstMsg.includes('orch_dispatch'), 'resync must include full orchestration rules');
+  assert.ok(compFirstMsg.includes('[ORCH POOL]'), 'resync must include current pool markdown');
+  assert.equal(JSON.parse(readFileSync(compStatePath, 'utf8')).checkpointSig, '1:1');
+
+  assert.deepEqual(runCompHook(), {}, 'unchanged checkpoint must return zero-injection on the next turn');
+
+  writeFileSync(
+    transcriptComp,
+    `${JSON.stringify({ type: 'CHECKPOINT', step: 1 })}\n${JSON.stringify({ type: 'CHECKPOINT', step: 2, content: '<CONTEXT_SUMMARY>' })}\n`,
+    'utf8',
+  );
+  const compSecond = runCompHook();
+  assert.ok(compMsg(compSecond).includes('[CROSS-ORCH: COMPACT RESYNC]'), 'second CHECKPOINT must re-inject again');
+  assert.equal(JSON.parse(readFileSync(compStatePath, 'utf8')).checkpointSig, '2:2');
+  assert.deepEqual(runCompHook(), {}, 'second checkpoint must settle back to zero-injection');
 
   // (f) hosts/dsh/index.mjs mock Cordis ctx + anti-recursion
   const registeredTools = [];
@@ -838,7 +885,7 @@ try {
   }
   assert.equal(cmdGateFailed, true, 'L1: --adapter-cmd must fail without CROSS_ORCH_ALLOW_TEST_CMD=1');
 
-  // v1.1.2: inFlight skip/reclaim & explicit sessionId cwd auto-alignment
+  // Earlier: inFlight skip/reclaim & explicit sessionId cwd auto-alignment
   const inFlightPool = {
     workers: [
       {

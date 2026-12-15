@@ -69,7 +69,40 @@ function readHookState(filePath) {
   } catch {
     // ignore
   }
-  return { enabled: false, sig: '' };
+  return { enabled: false, sig: '', checkpointSig: '' };
+}
+
+function detectTranscriptCheckpoint(artifactDirectoryPath) {
+  if (!artifactDirectoryPath || typeof artifactDirectoryPath !== 'string') return '';
+  const transcriptPath = join(artifactDirectoryPath, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!existsSync(transcriptPath)) return '';
+  let count = 0;
+  let lastStep = 0;
+  try {
+    const lines = readFileSync(transcriptPath, 'utf-8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!obj || typeof obj !== 'object') continue;
+      const content = typeof obj.content === 'string' ? obj.content : '';
+      const isCheckpoint = obj.type === 'CHECKPOINT'
+        || content.trimStart().startsWith('# Resuming from a compaction')
+        || content.includes('<CONTEXT_SUMMARY>');
+      if (!isCheckpoint) continue;
+      count += 1;
+      const step = Number(obj.step ?? obj.stepIndex ?? obj.stepNumber);
+      lastStep = Number.isFinite(step) ? step : (i + 1);
+    }
+  } catch {
+    return '';
+  }
+  return count > 0 ? `${count}:${lastStep}` : '';
 }
 
 function writeHookState(filePath, data) {
@@ -118,7 +151,7 @@ async function main() {
 
   if (!cfg.enabled) {
     if (prev.enabled) {
-      writeHookState(stateFile, { enabled: false, sig: '' });
+      writeHookState(stateFile, { enabled: false, sig: '', checkpointSig: '' });
       process.stdout.write(
         JSON.stringify({
           injectSteps: [
@@ -137,6 +170,7 @@ async function main() {
     return;
   }
 
+  const checkpointSig = detectTranscriptCheckpoint(artifactDir);
   const pool = loadPool(scopeKey, { cwd: workspace, conversationId });
   const poolMarkdown = formatPoolMarkdown(pool, cfg);
   const stablePoolSig = [...(pool.workers || [])]
@@ -152,18 +186,24 @@ async function main() {
     stablePoolSig,
   ].join('|');
 
-  if (prev.enabled && prev.sig === sig) {
+  if (prev.enabled && prev.sig === sig && checkpointSig === (prev.checkpointSig || '')) {
     process.stdout.write('{}');
     return;
   }
 
-  const injectedText = buildBrainProtocol({
+  const compactResync = Boolean(
+    prev.enabled && checkpointSig && checkpointSig !== (prev.checkpointSig || ''),
+  );
+  const rules = buildBrainProtocol({
     hostName: 'Antigravity',
     config: cfg,
     poolMarkdown,
   });
+  const injectedText = compactResync
+    ? `[CROSS-ORCH: COMPACT RESYNC]\n\n${rules}`
+    : rules;
 
-  writeHookState(stateFile, { enabled: true, sig });
+  writeHookState(stateFile, { enabled: true, sig, checkpointSig });
   process.stdout.write(
     JSON.stringify({
       injectSteps: [

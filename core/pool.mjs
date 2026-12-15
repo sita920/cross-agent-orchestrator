@@ -484,7 +484,7 @@ export function formatPoolMarkdown(pool = {}, cfg = {}) {
     const best = ready[0];
     const sid = oneLine(best.worker.sessionId || best.worker.id, 40);
     lines.push(
-      `[POOL CAP ${ready.length}/${maxActiveWorkers}] Reuse lowest-pct READY worker ${sid} (${oneLine(best.worker.role, 28)}, ${best.status.pct}%) unless rotating >=${preparePct}% or running genuine parallel disjoint edits with forceNew=true.`,
+      `[POOL CAP ${ready.length}/${maxActiveWorkers}] NEVER means skipping delegation to execute directly in Brain. If no scope/domain match: reuse lowest-pct READY worker ${sid} (${oneLine(best.worker.role, 28)}, ${best.status.pct}%), or spawn a new worker for a different project cwd or genuine parallel disjoint work (forceNew=true).`,
     );
   }
   return [header, ...lines].join('\n');

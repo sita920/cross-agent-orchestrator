@@ -32,6 +32,7 @@ If your initial prompt contains `CROSS_ORCH_WORKER=1` or `[CROSS-ORCH-WORKER]`, 
 2. **Mandatory 3-Step Worker Selection Tree**: Call `orch_pool` before creating a new worker (default cap `maxActiveWorkers = 4` active `READY` workers):
    - **Step 1 — Coarse Subsystem Roles**: Keep `<= 4` coarse subsystem roles (e.g. `DSH [backend]`, `CODEX [tests]`). **Never** invent disposable `batch-*`, `hotfix-*`, or per-component roles.
    - **Step 2 — Reuse Before Spawning**: Reuse a `READY` (`< 75%`) worker by matching `scope:` files -> coarse domain -> lowest-pct `READY` worker when `[POOL CAP]` is reached (pass its `sessionId`).
+     - **`[POOL CAP]` NEVER means skipping delegation to execute directly in Brain.** At cap with no scope/domain match, reuse the lowest-`pct` `READY` worker, **OR** spawn a new worker when targeting a different project `cwd` or doing genuine parallel disjoint work (`forceNew: true`).
    - **Step 3 — Parallel / Rotation Flags**: Pass `forceNew: true` **only** for genuine parallel disjoint edits; pass `fresh: true` **only** when rotating a `PREPARE` (`>= 75%`) or `ROTATE` (`>= 85%`) worker.
 3. **Dispatch External Worker**:
    - Provide a coarse subsystem `role`, optional `targetFiles` (`string[]`), self-contained `prompt`, and specific project `cwd`.
