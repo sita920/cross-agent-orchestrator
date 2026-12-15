@@ -16,4 +16,4 @@ Add this snippet to your project's `AGENTS.md` (Codex CLI) or `GEMINI.md` (Gemin
 3. **Dispatch & Rotate**:
    - Pass `forceNew: true` only for genuine parallel disjoint edits; pass `fresh: true` only when rotating `PREPARE` (`>= 75%`) / `ROTATE` (`>= 85%`).
    - Use `mode: "research"` for read-only exploration (enforces `read-only` permissions).
-4. **Verify**: Inspect diffs/test output directly and route localized fixes back to the same `sessionId`.
+4. **Verify & Cache Hygiene**: Inspect diffs/test output directly and route localized fixes back to the same `sessionId`. Keep each external subtask scoped to ~90–120s (under typical 3–5 min prompt cache idle TTLs) and wrap up / compact before Brain context exceeds ~150k.

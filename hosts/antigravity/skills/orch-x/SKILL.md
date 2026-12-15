@@ -38,3 +38,4 @@ If your initial prompt contains `CROSS_ORCH_WORKER=1` or `[CROSS-ORCH-WORKER]`, 
    - Provide a coarse subsystem `role`, optional `targetFiles` (`string[]`), self-contained `prompt`, and specific project `cwd`.
    - Use `mode: "research"` for read-only surveys (automatically enforces `read-only` permissions).
 4. **Audit & Rework**: Verify diffs and test results directly. Send localized rework back to the same `sessionId`, or take over in Brain if a worker stays blocked.
+5. **Cache & Context Hygiene**: Scope each external worker subtask to finish within **~90–120 seconds** (well under the 3–5 minute server KV-cache idle eviction window) so Brain's prompt cache stays warm on return; wrap up or `/compact` before main context exceeds ~150k.

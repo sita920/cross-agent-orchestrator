@@ -69,15 +69,21 @@ function readHookState(filePath) {
   } catch {
     // ignore
   }
-  return { enabled: false, sig: '', checkpointSig: '' };
+  return { enabled: false, sig: '', checkpointSig: '', brainTier: '' };
 }
 
-function detectTranscriptCheckpoint(artifactDirectoryPath) {
-  if (!artifactDirectoryPath || typeof artifactDirectoryPath !== 'string') return '';
+const BRAIN_CONTEXT_WINDOW = 500000;
+const BRAIN_WARN_PCT = 30;
+const BRAIN_HIGH_PCT = 45;
+
+function inspectTranscriptSignals(artifactDirectoryPath) {
+  const empty = { checkpointSig: '', brainTier: '', brainNotice: '' };
+  if (!artifactDirectoryPath || typeof artifactDirectoryPath !== 'string') return empty;
   const transcriptPath = join(artifactDirectoryPath, '.system_generated', 'logs', 'transcript.jsonl');
-  if (!existsSync(transcriptPath)) return '';
+  if (!existsSync(transcriptPath)) return empty;
   let count = 0;
   let lastStep = 0;
+  let latestTokens = 0;
   try {
     const lines = readFileSync(transcriptPath, 'utf-8').split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
@@ -90,6 +96,11 @@ function detectTranscriptCheckpoint(artifactDirectoryPath) {
         continue;
       }
       if (!obj || typeof obj !== 'object') continue;
+      if (obj.type === 'PLANNER_RESPONSE') {
+        const tot = (Number(obj.input_tokens) || 0) + (Number(obj.cache_read_tokens) || 0);
+        if (tot > 0) latestTokens = tot;
+        continue;
+      }
       const content = typeof obj.content === 'string' ? obj.content : '';
       const isCheckpoint = obj.type === 'CHECKPOINT'
         || content.trimStart().startsWith('# Resuming from a compaction')
@@ -100,9 +111,21 @@ function detectTranscriptCheckpoint(artifactDirectoryPath) {
       lastStep = Number.isFinite(step) ? step : (i + 1);
     }
   } catch {
-    return '';
+    return empty;
   }
-  return count > 0 ? `${count}:${lastStep}` : '';
+  const checkpointSig = count > 0 ? `${count}:${lastStep}` : '';
+  const pct = latestTokens > 0 ? Math.round((latestTokens / BRAIN_CONTEXT_WINDOW) * 100) : 0;
+  const approxK = Math.round(latestTokens / 1000);
+  let brainTier = '';
+  let brainNotice = '';
+  if (pct >= BRAIN_HIGH_PCT) {
+    brainTier = 'HIGH';
+    brainNotice = `[BRAIN CONTEXT] Main window context reached ~${approxK}k (${pct}%); high cache eviction & recompute risk. Wrap up this phase and suggest /compact or a fresh handoff window.`;
+  } else if (pct >= BRAIN_WARN_PCT) {
+    brainTier = 'WARN';
+    brainNotice = `[BRAIN CONTEXT] Main window context reached ~${approxK}k (${pct}%); consider wrapping up this phase and running /compact before cache eviction spikes.`;
+  }
+  return { checkpointSig, brainTier, brainNotice };
 }
 
 function writeHookState(filePath, data) {
@@ -151,7 +174,7 @@ async function main() {
 
   if (!cfg.enabled) {
     if (prev.enabled) {
-      writeHookState(stateFile, { enabled: false, sig: '', checkpointSig: '' });
+      writeHookState(stateFile, { enabled: false, sig: '', checkpointSig: '', brainTier: '' });
       process.stdout.write(
         JSON.stringify({
           injectSteps: [
@@ -170,7 +193,7 @@ async function main() {
     return;
   }
 
-  const checkpointSig = detectTranscriptCheckpoint(artifactDir);
+  const { checkpointSig, brainTier, brainNotice } = inspectTranscriptSignals(artifactDir);
   const pool = loadPool(scopeKey, { cwd: workspace, conversationId });
   const poolMarkdown = formatPoolMarkdown(pool, cfg);
   const stablePoolSig = [...(pool.workers || [])]
@@ -186,24 +209,43 @@ async function main() {
     stablePoolSig,
   ].join('|');
 
-  if (prev.enabled && prev.sig === sig && checkpointSig === (prev.checkpointSig || '')) {
+  const prevBrainTier = prev.brainTier || '';
+  const brainChanged = brainTier !== prevBrainTier;
+  const compactResync = Boolean(
+    prev.enabled && checkpointSig && checkpointSig !== (prev.checkpointSig || ''),
+  );
+  const needsFullRules = !prev.enabled || prev.sig !== sig || compactResync;
+
+  if (!needsFullRules) {
+    if (brainChanged) {
+      writeHookState(stateFile, { enabled: true, sig, checkpointSig, brainTier });
+      if (brainNotice) {
+        process.stdout.write(
+          JSON.stringify({
+            injectSteps: [{ systemMessage: { systemMessage: brainNotice } }],
+            terminationBehavior: '',
+          })
+        );
+        return;
+      }
+    }
     process.stdout.write('{}');
     return;
   }
 
-  const compactResync = Boolean(
-    prev.enabled && checkpointSig && checkpointSig !== (prev.checkpointSig || ''),
-  );
   const rules = buildBrainProtocol({
     hostName: 'Antigravity',
     config: cfg,
     poolMarkdown,
   });
-  const injectedText = compactResync
+  let injectedText = compactResync
     ? `[CROSS-ORCH: COMPACT RESYNC]\n\n${rules}`
     : rules;
+  if (brainNotice && (!prev.enabled || compactResync || brainChanged)) {
+    injectedText += `\n\n${brainNotice}`;
+  }
 
-  writeHookState(stateFile, { enabled: true, sig, checkpointSig });
+  writeHookState(stateFile, { enabled: true, sig, checkpointSig, brainTier });
   process.stdout.write(
     JSON.stringify({
       injectSteps: [

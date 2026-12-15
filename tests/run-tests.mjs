@@ -725,6 +725,32 @@ try {
   assert.equal(JSON.parse(readFileSync(compStatePath, 'utf8')).checkpointSig, '2:2');
   assert.deepEqual(runCompHook(), {}, 'second checkpoint must settle back to zero-injection');
 
+  // Brain context threshold warnings (30% WARN / 45% HIGH) with zero-injection steady state
+  writeFileSync(
+    transcriptComp,
+    [
+      JSON.stringify({ type: 'CHECKPOINT', step: 1 }),
+      JSON.stringify({ type: 'CHECKPOINT', step: 2, content: '<CONTEXT_SUMMARY>' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 155000 }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const brainWarn = runCompHook();
+  assert.ok(compMsg(brainWarn).includes('[BRAIN CONTEXT]') && compMsg(brainWarn).includes('32%'), '30% brain context must emit WARN once');
+  assert.deepEqual(runCompHook(), {}, 'steady WARN brain context must return zero-injection');
+  writeFileSync(
+    transcriptComp,
+    [
+      JSON.stringify({ type: 'CHECKPOINT', step: 1 }),
+      JSON.stringify({ type: 'CHECKPOINT', step: 2, content: '<CONTEXT_SUMMARY>' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 230000 }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const brainHigh = runCompHook();
+  assert.ok(compMsg(brainHigh).includes('[BRAIN CONTEXT]') && compMsg(brainHigh).includes('47%'), '45% brain context must emit HIGH once');
+  assert.deepEqual(runCompHook(), {}, 'steady HIGH brain context must return zero-injection');
+
   // (f) hosts/dsh/index.mjs mock Cordis ctx + anti-recursion
   const registeredTools = [];
   const registeredSections = [];

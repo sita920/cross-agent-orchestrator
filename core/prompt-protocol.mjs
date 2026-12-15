@@ -24,6 +24,7 @@ export function buildBrainProtocol({
     `2. Before spawning, check [ORCH POOL]: reuse READY (<${preparePct}%) worker matching scope: -> coarse domain -> lowest-pct under [POOL CAP].`,
     `3. Always pass the specific project/repo subdirectory as cwd (never a broad home directory), and keep cwd aligned when resuming sessionId.`,
     `4. Use forceNew=true only for genuine parallel disjoint edits; use fresh=true only to rotate >=${preparePct}% PREPARE/ROTATE workers.`,
+    `5. KV-Cache Hygiene: scope each external subtask to finish within ~90–120s (well under the 3–5 min host KV-cache idle eviction window), and wrap up / compact before Brain context exceeds ~150k.`,
   ].join('\n');
 
   let protocol;

@@ -32,3 +32,4 @@ If your initial prompt contains `CROSS_ORCH_WORKER=1` or `[CROSS-ORCH-WORKER]`, 
    - Pass a coarse subsystem `role`, optional `targetFiles`, self-contained `prompt`, and `cwd`.
    - Use `mode: "research"` for read-only exploration (automatically enforces `read-only` permissions).
 4. **Audit & Rework**: Verify diffs and test results directly. For localized fixes, send feedback back to the same `sessionId` (`orch_dispatch`); take over in Brain if a worker remains blocked.
+5. **Cache Hygiene**: Scope each external subtask to finish within **~90–120 seconds** (under typical 3–5 min prompt cache idle TTLs) and wrap up / compact before Brain context exceeds ~150k.
