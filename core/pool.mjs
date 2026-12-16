@@ -158,6 +158,37 @@ export function extractDomainTokens(role = '') {
 }
 
 /**
+ * Strip disposable batch/hotfix/step/vN modifiers from role names when persisting
+ * new pool entries so disposable labels cannot pollute the worker pool.
+ */
+export function canonicalizeRoleName(role = '', adapterName = '') {
+  const raw = safeText(role);
+  if (!raw) return 'External Worker';
+  const cleanTag = (inner) => {
+    const parts = inner
+      .split(/([\s/_-]+)/)
+      .filter((tok) => {
+        const low = tok.trim().toLowerCase();
+        if (!low) return false;
+        if (/^[\s/_-]+$/.test(tok)) return true;
+        if (/^(batch|hotfix|step|part|tweak|polish|patch|fix|v\d+|\d+)$/i.test(low)) return false;
+        return true;
+      })
+      .join('')
+      .replace(/^[\s/_-]+|[\s/_-]+$/g, '')
+      .replace(/[\s/_-]{2,}/g, '-');
+    return parts || inner.trim();
+  };
+  const bracketed = raw.match(/^(.*?)\[([^\]]+)\](.*)$/);
+  if (bracketed) {
+    const prefix = (bracketed[1] || '').trim() || (adapterName ? adapterName.toUpperCase() : 'EXT');
+    const domain = cleanTag(bracketed[2]);
+    return `${prefix} [${domain}]`.slice(0, 64);
+  }
+  return (cleanTag(raw) || raw).slice(0, 64);
+}
+
+/**
  * Extract up to 3 unique file basenames from explicit targetFiles and text.
  */
 export function extractScopeBasenames(text = '', explicitFiles = []) {

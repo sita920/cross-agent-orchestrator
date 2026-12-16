@@ -14,7 +14,8 @@
   "description": "Any-Agent Brain to Any-Agent Hands orchestrator plugin — install into DeepSeek Harness (dsh), Claude Code, Codex, Gemini CLI, or Antigravity to let any host model orchestrate external CLI agents with persistent module-pinned sessions and dynamic model discovery.",
   "main": "./hosts/dsh/index.mjs",
   "scripts": {
-    "test": "node tests/run-tests.mjs"
+    "test": "node tests/run-tests.mjs",
+    "lint:ai": "node scripts/lint-ai-contracts.mjs"
   },
   "exports": {
     ".": "./hosts/dsh/index.mjs",

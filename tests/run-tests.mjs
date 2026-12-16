@@ -34,8 +34,8 @@ const {
 } = await import('../core/discovery.mjs');
 const { getAdapter, listBuiltInAdapters } = await import('../core/adapters/index.mjs');
 const { resolveWindowsCmdShim } = await import('../core/adapters/cli-presets.mjs');
-const { extractDomainTokens, findReusableWorker, formatPoolMarkdown, getPoolPath, getPoolTelemetry, isWorkerInFlight, resolveScopeKey, setWorkerInFlight, upsertWorker } = await import('../core/pool.mjs');
-const { dispatchExternalWorker } = await import('../core/runner.mjs');
+const { canonicalizeRoleName, extractDomainTokens, findReusableWorker, formatPoolMarkdown, getPoolPath, getPoolTelemetry, isWorkerInFlight, resolveScopeKey, setWorkerInFlight, upsertWorker } = await import('../core/pool.mjs');
+const { assertSpecificCwd, dispatchExternalWorker } = await import('../core/runner.mjs');
 const { apply: applyDshPlugin } = await import('../hosts/dsh/index.mjs');
 
 function testEnv(extra = {}) {
@@ -976,6 +976,16 @@ try {
   });
   assert.notEqual(concRes.sessionId, alignSeed.sessionId, 'inFlight session must not be reused concurrently');
   setWorkerInFlight(alignScope, { adapter: 'dsh', sessionId: alignSeed.sessionId, inFlight: false, pid: process.pid }, { cwd: cwdA });
+
+  // Executable runtime guards replacing prose-only rules + AI contract lint
+  assert.throws(() => assertSpecificCwd(process.env.USERPROFILE || process.env.HOME || '/'), /Refused broad cwd/);
+  assert.equal(canonicalizeRoleName('DSH [auth-batch-2]', 'dsh'), 'DSH [auth]');
+  assert.equal(canonicalizeRoleName('DSH [星图-hotfix-v2]', 'dsh'), 'DSH [星图]');
+  const lintOut = execFileSync(process.execPath, [join(ROOT, 'scripts', 'lint-ai-contracts.mjs')], {
+    env: testEnv(),
+    encoding: 'utf8',
+  });
+  assert.ok(lintOut.includes('CROSS_ORCH_AI_CONTRACT_LINT_PASSED'), 'lint-ai-contracts.mjs must pass');
 
   console.log('ALL_CROSS_ORCH_TESTS_PASSED');
 } finally {

@@ -3,6 +3,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+/**
+ * @typedef {'read-only'|'workspace-write'|'danger-full-access'} PermissionMode
+ * @typedef {'tiered'|'strict'|'auto'} PlanGateMode
+ * @typedef {{ command: string, label?: string, shortLabel?: string, modelFlag?: string, defaultModel?: string, stdinMode?: 'stdin'|'arg', contextWindow?: number, args?: string[], resumeArgs?: string[], env?: Record<string, string> }} CustomAgentSpec
+ * @typedef {{ enabled: boolean, strictBrain: boolean, defaultAgent: string, defaultModel: string, defaultPermission: PermissionMode, contextWindow: number, preparePct: number, rotatePct: number, maxActiveWorkers: number, maxReworkRounds: number, planGate: PlanGateMode, customAgents: Record<string, CustomAgentSpec> }} OrchestratorConfig
+ */
+
 export const DEFAULT_CONFIG = Object.freeze({
   enabled: true,
   strictBrain: false,

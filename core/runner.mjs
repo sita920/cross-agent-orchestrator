@@ -2,12 +2,13 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, parse, resolve } from 'node:path';
 import { resolveWindowsCmdShim } from './adapters/cli-presets.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { loadConfig } from './config.mjs';
 import { getAgentCatalog } from './discovery.mjs';
 import {
+  canonicalizeRoleName,
   computeWorkerStatus,
   extractScopeBasenames,
   findReusableWorker,
@@ -51,6 +52,16 @@ function cleanupStalePatchFiles(dir) {
   } catch {
     // ignore dir scan errors
   }
+}
+
+export function assertSpecificCwd(cwd) {
+  if (process.env.CROSS_ORCH_ALLOW_BROAD_CWD === '1') return resolve(cwd);
+  const resolved = resolve(String(cwd || ''));
+  const norm = (p) => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  if (norm(resolved) === norm(homedir()) || norm(resolved) === norm(parse(resolved).root)) {
+    throw new Error(`Refused broad cwd "${resolved}": pass a specific project/repo subdirectory (or set CROSS_ORCH_ALLOW_BROAD_CWD=1).`);
+  }
+  return resolved;
 }
 
 function safeText(value, fallback = '') {
@@ -247,11 +258,12 @@ function formatMicroReport({ adapter, role, sessionId, exitCode, model, status, 
  * appropriate. CROSS_ORCH_WORKER is always injected to prevent dsh recursion.
  */
 export async function dispatchExternalWorker(options = {}) {
-  const cwd = resolve(safeText(options.cwd) || process.cwd());
+  const cwd = assertSpecificCwd(safeText(options.cwd) || process.cwd());
   const scopeKey = resolveScopeKey({ scopeKey: options.scopeKey, cwd });
   const cfg = loadConfig(scopeKey);
   const adapterName = (safeText(options.adapter) || cfg.defaultAgent || 'dsh').toLowerCase();
   const role = safeText(options.role) || 'External Worker';
+  const canonicalRole = canonicalizeRoleName(role, adapterName);
   const mode = options.mode === 'research' ? 'research' : 'exec';
   const model = safeText(options.model ?? cfg.defaultModel);
   const permission = safeText(options.permission)
@@ -427,6 +439,7 @@ export async function dispatchExternalWorker(options = {}) {
   const ownedScopes = extractScopeBasenames(`${options.prompt ?? ''}\n${parsed.text || ''}`, promptScopes);
   const shouldPersist = Boolean(effectiveSessionId) || runResult.exitCode === 0;
   let entry;
+  const storedRole = reusedReason === 'new' ? canonicalRole : role;
   if (shouldPersist) {
     markedInFlight = false;
     try {
@@ -434,7 +447,7 @@ export async function dispatchExternalWorker(options = {}) {
         ...(previous || {}),
         sessionId: effectiveSessionId,
         adapter: adapterName,
-        role,
+        role: reusedReason === 'cap_fallback' || reusedReason === 'domain_match' ? (previous?.role || storedRole) : storedRole,
         requestedModel: model,
         actualModel: parsed.actualModel || previous?.actualModel || '',
         mode,
